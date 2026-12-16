@@ -150,7 +150,10 @@ fn main() -> ExitCode {
     let command = match cli.command {
         Some(c) => c,
         None => {
-            if !io::stdin().is_terminal() && !cli.json {
+            let has_display = cfg!(not(target_os = "linux"))
+                || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            if has_display && !cli.json {
                 Command::Gui
             } else {
                 Command::Status

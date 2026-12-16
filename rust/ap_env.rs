@@ -100,6 +100,64 @@ impl ApEnv {
             )
         })
     }
+
+    /// Launches the user's Archipelago / MultiworldGG Launcher directly from `ap_root`.
+    pub fn launch_launcher(&self) -> Result<()> {
+        let binaries = [
+            "ArchipelagoLauncher.exe",
+            "ArchipelagoLauncher",
+            "MultiworldGGLauncher.exe",
+            "MultiworldGGLauncher",
+            "ArchipelagoLauncherDebug.exe",
+        ];
+        for b in binaries {
+            let p = self.root.join(b);
+            if p.is_file() {
+                std::process::Command::new(&p)
+                    .current_dir(&self.root)
+                    .spawn()
+                    .map_err(|e| {
+                        Error::new(
+                            "launch_failed",
+                            format!("Could not start {}: {e}", p.display()),
+                        )
+                    })?;
+                return Ok(());
+            }
+        }
+        let script = self.root.join("Launcher.py");
+        if script.is_file() {
+            let py = self.require_python()?;
+            std::process::Command::new(py)
+                .arg(&script)
+                .current_dir(&self.root)
+                .spawn()
+                .map_err(|e| {
+                    Error::new("launch_failed", format!("Could not start Launcher.py: {e}"))
+                })?;
+            return Ok(());
+        }
+        Err(Error::new(
+            "missing_launcher",
+            format!(
+                "No Archipelago Launcher executable or Launcher.py found in {}.",
+                self.root.display()
+            ),
+        ))
+    }
+}
+
+/// Opens a folder in the OS file manager (Explorer / Finder / xdg-open).
+pub fn open_folder(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(path).spawn();
+    status.map_err(|e| Error::new("open_failed", format!("Could not open folder: {e}")))?;
+    Ok(())
 }
 
 /// Attempts to locate an Archipelago or MultiworldGG installation automatically.

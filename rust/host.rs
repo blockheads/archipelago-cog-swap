@@ -92,37 +92,7 @@ impl HostSession {
 
     /// Lists all staged `.yaml`/`.yml` files in `Players/` with parsed player name & game.
     pub fn list_staged_yamls(&self) -> Result<Vec<StagedYaml>> {
-        let mut out = vec![];
-        if !self.players_dir().is_dir() {
-            return Ok(out);
-        }
-        let mut entries: Vec<PathBuf> = fs::read_dir(self.players_dir())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                        e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
-                    })
-            })
-            .collect();
-        entries.sort();
-
-        for path in entries {
-            let file = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let text = fs::read_to_string(&path).unwrap_or_default();
-            let (name, game) = parse_yaml_summary(&text, &file);
-            out.push(StagedYaml {
-                file,
-                path,
-                name,
-                game,
-            });
-        }
-        Ok(out)
+        list_yamls_in(&self.players_dir())
     }
 
     /// Moves a player's YAML out of `Players/` into `Players/_removed/` (non-destructive).
@@ -156,6 +126,58 @@ impl HostSession {
             removed.push(format!("{} ({})", m.name, m.file));
         }
         Ok(removed)
+    }
+
+    /// Lists YAMLs previously moved into `Players/_removed/` so the host can Undo removal.
+    pub fn list_removed_yamls(&self) -> Result<Vec<StagedYaml>> {
+        list_yamls_in(&self.removed_dir())
+    }
+
+    /// Moves a YAML back from `Players/_removed/` into `Players/`.
+    pub fn restore_player(&self, query: &str) -> Result<Vec<String>> {
+        let q = files::fold(query.trim());
+        let matches: Vec<StagedYaml> = self
+            .list_removed_yamls()?
+            .into_iter()
+            .filter(|s| files::fold(&s.name) == q || files::fold(&s.file) == q)
+            .collect();
+        if matches.is_empty() {
+            return Err(Error::new(
+                "player_not_found",
+                format!("No removed YAML matching '{query}'."),
+            ));
+        }
+        fs::create_dir_all(self.players_dir())?;
+        let mut restored = vec![];
+        for m in matches {
+            let dst = self.players_dir().join(&m.file);
+            if fs::rename(&m.path, &dst).is_err() {
+                fs::copy(&m.path, &dst)?;
+                fs::remove_file(&m.path)?;
+            }
+            restored.push(format!("{} ({})", m.name, m.file));
+        }
+        Ok(restored)
+    }
+
+    /// Copies a local YAML file into `Players/` (used by Host drag-and-drop / Add YAML button).
+    pub fn add_yaml_file(&self, src: &Path) -> Result<String> {
+        let fname = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| Error::new("invalid_path", "Invalid YAML file path."))?;
+        files::safe_filename(&fname)?;
+        let low = files::fold(&fname);
+        if !(low.ends_with(".yaml") || low.ends_with(".yml")) {
+            return Err(Error::new(
+                "invalid_yaml",
+                "Only .yaml / .yml files can be added.",
+            ));
+        }
+        let bytes = fs::read(src)?;
+        let dst = self.players_dir().join(&fname);
+        files::write_atomic(&dst, &bytes)?;
+        Ok(fname)
     }
 
     /// Builds a `Published` pack snapshot from `<ap_root>/custom_worlds/*.apworld`,
@@ -327,6 +349,40 @@ impl HostSession {
             seed,
         )
     }
+}
+
+fn list_yamls_in(dir: &Path) -> Result<Vec<StagedYaml>> {
+    let mut out = vec![];
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
+                })
+        })
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let file = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let (name, game) = parse_yaml_summary(&text, &file);
+        out.push(StagedYaml {
+            file,
+            path,
+            name,
+            game,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_yaml_summary(text: &str, fallback_file: &str) -> (String, String) {
