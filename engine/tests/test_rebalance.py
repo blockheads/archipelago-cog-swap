@@ -31,7 +31,9 @@ def _verify_beatable(
     for s, w in worlds_by_slot.items():
         for pre in w.precollected:
             state[s][pre] += 1
-        for net_item in savedata["received_items"][(0, s)]:
+        for net_item in savedata["received_items"].get(
+            (0, s, True), savedata["received_items"].get((0, s), [])
+        ):
             state[s][int(net_item[0])] += 1
 
     checked = {s: set(savedata["location_checks"][(0, s)]) for s in worlds_by_slot}

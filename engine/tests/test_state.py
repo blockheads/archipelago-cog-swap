@@ -55,12 +55,12 @@ def test_multidata_and_apsave_roundtrip_and_zip(tmp_path: Path) -> None:
 
     save = empty_apsave(md)
     save["location_checks"][(0, 1)].add(101)
-    save["received_items"][(0, 2)].append(FallbackNetworkItem(201, 101, 1, 1))
+    save["received_items"].setdefault((0, 2, True), []).append(FallbackNetworkItem(201, 101, 1, 1))
     save_apsave(save_path, save)
 
     loaded_save = load_apsave(save_path, md)
     assert loaded_save["location_checks"][(0, 1)] == {101}
-    assert len(loaded_save["received_items"][(0, 2)]) == 1
+    assert len(loaded_save["received_items"][(0, 2, True)]) == 1
 
     info = inspect_session(md_path, save_path)
     assert info["seed_name"] == "987654321"

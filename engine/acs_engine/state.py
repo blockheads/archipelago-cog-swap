@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import tempfile
 import zipfile
@@ -87,7 +88,6 @@ def empty_apsave(multidata: dict[str, Any]) -> dict[str, Any]:
     for _name, (team, slot) in connect_names.items():
         key = (team, slot)
         location_checks[key] = set()
-        received_items[key] = []
         hints_used[key] = 0
         hints[key] = set()
         client_game_state[key] = 0
@@ -101,10 +101,14 @@ def empty_apsave(multidata: dict[str, Any]) -> dict[str, Any]:
         "location_checks": location_checks,
         "name_aliases": {},
         "client_game_state": client_game_state,
+        "client_activity_timers": (),
+        "client_connection_timers": (),
+        "goal_overrides": [],
+        "group_collected": {},
         "stored_data": {},
         "race_mode": 0,
         "video": False,
-        "random_state": None,
+        "random_state": random.Random().getstate(),
     }
 
 
@@ -188,7 +192,9 @@ def inspect_session(
         name, game = slots[slot_id]
         total = len(locations_map.get(slot_id, {}))
         checked = len(loc_checks.get((0, slot_id), set()))
-        received = len(recv_items.get((0, slot_id), []))
+        received = len(
+            recv_items.get((0, slot_id, True), recv_items.get((0, slot_id), []))
+        )
         players.append(
             {
                 "slot": slot_id,
@@ -213,5 +219,15 @@ def load_meta(path: Path | None) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _json_safe(obj: Any) -> Any:
+    """Normalizes YAML-parsed dicts with mixed int/bool/str keys for deterministic JSON output."""
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_json_safe(x) for x in obj]
+    return obj
+
+
 def save_meta(path: Path, meta: dict[str, Any]) -> None:
-    atomic_write_bytes(path, json.dumps(meta, indent=2, sort_keys=True).encode("utf-8"))
+    payload = json.dumps(_json_safe(meta), indent=2, sort_keys=True, default=str).encode("utf-8")
+    atomic_write_bytes(path, payload)

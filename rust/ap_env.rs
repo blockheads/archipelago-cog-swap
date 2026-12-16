@@ -193,8 +193,11 @@ pub fn looks_like_ap_root(dir: &Path) -> bool {
         || dir.join("ArchipelagoServer.exe").is_file()
         || dir.join("ArchipelagoServer").is_file()
         || dir.join("MultiworldGGServer.exe").is_file()
+        || dir.join("MultiworldGGServer").is_file()
         || dir.join("ArchipelagoLauncher.exe").is_file()
         || dir.join("ArchipelagoLauncher").is_file()
+        || dir.join("MultiworldGGLauncher.exe").is_file()
+        || dir.join("MultiworldGGLauncher").is_file()
         || dir.join("custom_worlds").is_dir()
 }
 
