@@ -22,6 +22,10 @@ pub fn default_store() -> Result<PathBuf> {
     Ok(directory()?.join("store"))
 }
 
+pub fn default_session() -> Result<PathBuf> {
+    Ok(directory()?.join("session"))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Settings {
     /// Path to any Archipelago or MultiworldGG root installation / checkout.
@@ -40,6 +44,9 @@ pub struct Settings {
     /// Last joined room code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_code: Option<String>,
+    /// Last used host session folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dir: Option<PathBuf>,
     /// Max download speed in MB/s (0 or absent = unlimited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_limit: Option<f64>,

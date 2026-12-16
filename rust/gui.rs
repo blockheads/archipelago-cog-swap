@@ -205,9 +205,11 @@ impl App {
             None => "Set your Archipelago folder under Setup.".into(),
         };
 
-        let default_session = std::env::current_dir()
-            .map(|d| d.join("acs_session"))
-            .unwrap_or_else(|_| PathBuf::from("acs_session"));
+        let default_session = settings
+            .session_dir
+            .clone()
+            .or_else(|| archipelago_cog_swap::config::default_session().ok())
+            .unwrap_or_else(|| PathBuf::from("acs_session"));
 
         Self {
             mode: Mode::Play,
@@ -300,6 +302,7 @@ impl App {
                     }
                     PickKind::SessionFolder => {
                         self.session_dir_str = dir.to_string_lossy().into_owned();
+                        self.save_settings();
                         self.refresh_host_roster();
                     }
                     _ => {}
@@ -448,6 +451,8 @@ impl App {
             (!self.engine_str.trim().is_empty()).then(|| PathBuf::from(self.engine_str.trim()));
         self.settings.slot_name =
             (!self.slot_str.trim().is_empty()).then(|| self.slot_str.trim().to_owned());
+        self.settings.session_dir = (!self.session_dir_str.trim().is_empty())
+            .then(|| PathBuf::from(self.session_dir_str.trim()));
         self.settings.speed_limit = (self.speed_limit > 0.0).then_some(self.speed_limit);
         archipelago_cog_swap::throttle::set(self.settings.speed_limit_bytes());
         let _ = self.settings.save();
@@ -533,7 +538,7 @@ impl App {
         let repaint = ctx.clone();
 
         std::thread::spawn(move || {
-            let res = (|| -> Result<String> {
+            let res = (|| -> Result<(String, u32, String)> {
                 let store = Store::open(&store_path)?;
                 let sum = sync::join_and_sync(&code, None, &ap_env.root, &store, slot.as_deref())?;
                 let mut connect_str = sum.server_address.clone();
@@ -547,19 +552,24 @@ impl App {
                         }
                     }
                 }
-                Ok(format!(
-                    "Synced '{}' (epoch {}). Connect to {connect_str}.",
-                    sum.pack_name, sum.epoch
+                Ok((
+                    format!(
+                        "Synced '{}' (epoch {}). Connect to {connect_str}.",
+                        sum.pack_name, sum.epoch
+                    ),
+                    sum.epoch,
+                    connect_str,
                 ))
             })();
             match res {
-                Ok(msg) => {
+                Ok((msg, initial_epoch, connect_str)) => {
                     let _ = tx.send(UiMsg::Status(msg));
                     let _ = tx.send(UiMsg::Done);
                     repaint.request_repaint();
                     if let Ok(store) = Store::open(&store_path) {
                         let tx_watch = tx.clone();
                         let repaint_watch = repaint.clone();
+                        let mut last_epoch = initial_epoch;
                         let _ = sync::watch_with_callback(
                             &code,
                             None,
@@ -570,10 +580,19 @@ impl App {
                             &new_watch_stop,
                             move |pack| {
                                 let _ = tx_watch.send(UiMsg::PackLoaded(Box::new(pack.clone())));
-                                let _ = tx_watch.send(UiMsg::Status(format!(
-                                    "Auto-synced '{}' (epoch {}).",
-                                    pack.name, pack.room.epoch
-                                )));
+                                let note = if pack.room.epoch > last_epoch {
+                                    last_epoch = pack.room.epoch;
+                                    format!(
+                                        "Cog-Swap done (epoch {}) — reconnect your game client to {connect_str}.",
+                                        pack.room.epoch
+                                    )
+                                } else {
+                                    format!(
+                                        "World updated ('{}', epoch {}) — ready on {connect_str}.",
+                                        pack.name, pack.room.epoch
+                                    )
+                                };
+                                let _ = tx_watch.send(UiMsg::Status(note));
                                 repaint_watch.request_repaint();
                             },
                         );
@@ -1269,37 +1288,8 @@ impl App {
             .spacing([8.0, 5.0])
             .show(ui, |ui| {
                 self.ui_ap_folder_row(ctx, ui);
-                ui.label("Cache folder");
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 64.0).max(120.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.store_str).desired_width(w));
-                    if ui.button("Browse").clicked() {
-                        self.pick_folder_async(ctx, PickKind::StoreFolder, "Choose Cache Folder");
-                    }
-                });
-                ui.end_row();
                 ui.label("Room code");
                 ui.add(wide(&mut self.room_code_input).hint_text("paste the host's room code"));
-                ui.end_row();
-                ui.label("Slot name");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.slot_str)
-                            .desired_width(180.0)
-                            .hint_text("optional"),
-                    );
-                    ui.label("Speed limit");
-                    ui.add(
-                        egui::DragValue::new(&mut self.speed_limit)
-                            .range(0.0..=1000.0)
-                            .speed(0.5)
-                            .suffix(" MB/s"),
-                    );
-                    if ui.button("Save").clicked() {
-                        self.save_settings();
-                        self.set_ok("Saved settings.");
-                    }
-                });
                 ui.end_row();
             });
 
@@ -1336,6 +1326,53 @@ impl App {
                 ui.weak("drop .yaml anywhere to send & sync");
             }
         });
+
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Advanced")
+            .id_salt("play_advanced")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new("play_advanced_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label("Slot name");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.slot_str)
+                                    .desired_width(180.0)
+                                    .hint_text("auto-filled from .yaml"),
+                            );
+                            ui.label("Speed limit");
+                            ui.add(
+                                egui::DragValue::new(&mut self.speed_limit)
+                                    .range(0.0..=1000.0)
+                                    .speed(0.5)
+                                    .suffix(" MB/s"),
+                            );
+                            if ui.button("Save").clicked() {
+                                self.save_settings();
+                                self.set_ok("Saved settings.");
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Cache folder");
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 64.0).max(120.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.store_str).desired_width(w),
+                            );
+                            if ui.button("Browse").clicked() {
+                                self.pick_folder_async(
+                                    ctx,
+                                    PickKind::StoreFolder,
+                                    "Choose Cache Folder",
+                                );
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
 
         if let Some(pack) = self.loaded_pack.clone() {
             ui.add_space(6.0);
@@ -1671,6 +1708,69 @@ impl App {
                 }
             }
         });
+
+        if let Some(rh) = self.running_host.as_ref() {
+            let has_world = rh.session.multidata_path().is_file();
+            if has_world {
+                let host_addr = format!("localhost:{}", rh.port);
+                let patches_dir = rh.session.patches_dir();
+                let single_patch: Option<PathBuf> = std::fs::read_dir(&patches_dir)
+                    .ok()
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok().map(|e| e.path()))
+                            .filter(|p| p.is_file())
+                            .collect::<Vec<_>>()
+                    })
+                    .and_then(|mut v| if v.len() == 1 { v.pop() } else { None });
+                let mut copy_host_addr = false;
+                let mut launch_host = false;
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Server:");
+                    ui.monospace(&host_addr);
+                    let copy_lbl = if self.copied("host_addr") {
+                        "Copied"
+                    } else {
+                        "Copy"
+                    };
+                    if ui.button(copy_lbl).clicked() {
+                        copy_host_addr = true;
+                    }
+                    let launch_resp = ui.button("Launch Archipelago");
+                    let launch_resp = if let Some(p) = &single_patch {
+                        let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                        launch_resp.on_hover_text(format!("Opens {fname} directly in Archipelago."))
+                    } else {
+                        launch_resp
+                    };
+                    if launch_resp.clicked() {
+                        launch_host = true;
+                    }
+                    if ui.button("Patches").clicked() {
+                        let _ = ap_env::open_folder(&patches_dir);
+                    }
+                });
+                if copy_host_addr {
+                    self.copy_text(ctx, "host_addr", &host_addr);
+                }
+                if launch_host {
+                    match self
+                        .resolved_ap_env()
+                        .and_then(|e| e.launch_launcher(single_patch.as_deref()))
+                    {
+                        Ok(()) => {
+                            if let Some(p) = &single_patch {
+                                let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                                self.set_ok(format!("Launched Archipelago with {fname}."));
+                            } else {
+                                self.set_ok("Launched Archipelago.");
+                            }
+                        }
+                        Err(e) => self.set_err(e.message),
+                    }
+                }
+            }
+        }
 
         if let Some(rh) = self.running_host.as_ref() {
             if let Some(log_arc) = &rh.server_logs {
