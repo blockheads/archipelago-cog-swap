@@ -388,7 +388,7 @@ fn list_yamls_in(dir: &Path) -> Result<Vec<StagedYaml>> {
     Ok(out)
 }
 
-fn parse_yaml_summary(text: &str, fallback_file: &str) -> (String, String) {
+pub fn parse_yaml_summary(text: &str, fallback_file: &str) -> (String, String) {
     let mut name = None;
     let mut game = None;
     for line in text.lines() {

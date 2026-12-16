@@ -102,7 +102,9 @@ impl ApEnv {
     }
 
     /// Launches the user's Archipelago / MultiworldGG Launcher directly from `ap_root`.
-    pub fn launch_launcher(&self) -> Result<()> {
+    /// When `patch_file` is provided (e.g. an `.apmc` or `.apbp`), it is passed to the launcher
+    /// so Archipelago opens the right client and loads/patches it automatically.
+    pub fn launch_launcher(&self, patch_file: Option<&Path>) -> Result<()> {
         let binaries = [
             "ArchipelagoLauncher.exe",
             "ArchipelagoLauncher",
@@ -113,28 +115,30 @@ impl ApEnv {
         for b in binaries {
             let p = self.root.join(b);
             if p.is_file() {
-                std::process::Command::new(&p)
-                    .current_dir(&self.root)
-                    .spawn()
-                    .map_err(|e| {
-                        Error::new(
-                            "launch_failed",
-                            format!("Could not start {}: {e}", p.display()),
-                        )
-                    })?;
+                let mut cmd = std::process::Command::new(&p);
+                if let Some(patch) = patch_file {
+                    cmd.arg(patch);
+                }
+                cmd.current_dir(&self.root).spawn().map_err(|e| {
+                    Error::new(
+                        "launch_failed",
+                        format!("Could not start {}: {e}", p.display()),
+                    )
+                })?;
                 return Ok(());
             }
         }
         let script = self.root.join("Launcher.py");
         if script.is_file() {
             let py = self.require_python()?;
-            std::process::Command::new(py)
-                .arg(&script)
-                .current_dir(&self.root)
-                .spawn()
-                .map_err(|e| {
-                    Error::new("launch_failed", format!("Could not start Launcher.py: {e}"))
-                })?;
+            let mut cmd = std::process::Command::new(py);
+            cmd.arg(&script);
+            if let Some(patch) = patch_file {
+                cmd.arg(patch);
+            }
+            cmd.current_dir(&self.root).spawn().map_err(|e| {
+                Error::new("launch_failed", format!("Could not start Launcher.py: {e}"))
+            })?;
             return Ok(());
         }
         Err(Error::new(

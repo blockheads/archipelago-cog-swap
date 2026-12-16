@@ -1,7 +1,7 @@
 //! Client-side sync workflow: check what differs, auto-fetch missing files, deploy reversibly,
 //! and optionally watch for `/cog-swap` epoch bumps.
 use crate::{
-    deploy::{DeployReport, DeployState, Target},
+    deploy::{DeployReport, Target},
     files::fold,
     pack::{Entry, FileKind, Pack},
     peer::{self, RoomCode},
@@ -104,7 +104,8 @@ pub fn apply_fetched_pack(
     })
 }
 
-/// Polls the host periodically and automatically re-syncs whenever `/cog-swap` increments `room.epoch`.
+/// Polls the host periodically and automatically re-syncs whenever the host publishes new
+/// files (initial world generation, updated `.apworld`s/patches, or `/cog-swap` epoch bumps).
 pub fn watch(
     code: &RoomCode,
     direct: Option<SocketAddr>,
@@ -114,19 +115,41 @@ pub fn watch(
     interval: Duration,
     stop: &AtomicBool,
 ) -> Result<()> {
-    let mut last_epoch = match Target::new(ap_root.to_path_buf()).state() {
-        DeployState::Loaded { epoch, .. } => Some(epoch),
-        _ => None,
-    };
+    watch_with_callback(
+        code,
+        direct,
+        ap_root,
+        store,
+        slot_name,
+        interval,
+        stop,
+        |_| {},
+    )
+}
+
+/// Same as [`watch`], invoking `on_synced` whenever a new pack revision is applied.
+#[allow(clippy::too_many_arguments)]
+pub fn watch_with_callback<F: FnMut(&Pack)>(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    ap_root: &Path,
+    store: &Store,
+    slot_name: Option<&str>,
+    interval: Duration,
+    stop: &AtomicBool,
+    mut on_synced: F,
+) -> Result<()> {
+    let mut last_fp = store.pack().ok().flatten().map(|p| pack_fingerprint(&p));
 
     while !stop.load(Ordering::Relaxed) {
         match peer::fetch_pack(code, direct) {
             Ok(pack) => {
-                if last_epoch != Some(pack.room.epoch) {
+                let fp = pack_fingerprint(&pack);
+                if last_fp.as_deref() != Some(fp.as_str()) {
                     crate::say(
                         "epoch_changed",
                         &format!(
-                            "Host updated session to epoch {} — auto-syncing...",
+                            "Host updated session (epoch {}) — auto-syncing...",
                             pack.room.epoch
                         ),
                         serde_json::json!({"epoch": pack.room.epoch}),
@@ -140,7 +163,8 @@ pub fn watch(
                             serde_json::json!({"error": e.message}),
                         );
                     } else {
-                        last_epoch = Some(pack.room.epoch);
+                        last_fp = Some(fp);
+                        on_synced(&pack);
                     }
                 }
             }
@@ -161,4 +185,9 @@ pub fn watch(
         }
     }
     Ok(())
+}
+
+fn pack_fingerprint(pack: &Pack) -> String {
+    let bytes = serde_json::to_vec(pack).unwrap_or_default();
+    blake3::hash(&bytes).to_hex().to_string()
 }

@@ -5,8 +5,8 @@ use archipelago_cog_swap::{
     deploy::{DeployState, Target},
     engine::{CogSwapReport, EngineRunner},
     files::fold,
-    host::{HostSession, StagedYaml},
-    pack::{Pack, PlayerSummary},
+    host::{self, HostSession, StagedYaml},
+    pack::{FileKind, Pack, PlayerSummary},
     peer::{self, PeerServer, PeerTunnel, RoomCode, SharedState, YamlInbox},
     server::{ServerConfig, ServerSupervisor},
     store::Store,
@@ -36,7 +36,6 @@ enum PickKind {
     StoreFolder,
     SessionFolder,
     ClientYaml,
-    HostYamls,
 }
 
 enum UiMsg {
@@ -46,6 +45,7 @@ enum UiMsg {
     TunnelReady(PeerTunnel),
     PickedFolder(PickKind, PathBuf),
     PickedFiles(PickKind, Vec<PathBuf>),
+    YamlUploaded(String),
     Status(String),
     Error(String),
     HostSwapDone {
@@ -91,6 +91,7 @@ struct App {
     tunnel: Option<PeerTunnel>,
     watching: bool,
     watch_stop: Arc<AtomicBool>,
+    last_synced_code: Option<String>,
 
     // Host
     session_dir_str: String,
@@ -226,6 +227,7 @@ impl App {
             tunnel: None,
             watching: false,
             watch_stop: Arc::new(AtomicBool::new(false)),
+            last_synced_code: None,
             session_dir_str: default_session.to_string_lossy().into_owned(),
             pack_name_str: String::new(),
             server_port_str: String::new(),
@@ -302,19 +304,24 @@ impl App {
                     }
                     _ => {}
                 },
-                UiMsg::PickedFiles(kind, paths) => match kind {
-                    PickKind::ClientYaml => {
+                UiMsg::PickedFiles(kind, paths) => {
+                    if let PickKind::ClientYaml = kind {
                         if let Some(first) = paths.into_iter().next() {
                             self.upload_yaml_file(ctx, first);
                         }
                     }
-                    PickKind::HostYamls => self.add_host_yamls(paths),
-                    _ => {}
-                },
+                }
+                UiMsg::YamlUploaded(name) => {
+                    self.busy = None;
+                    self.progress = None;
+                    self.set_ok(format!("Sent {name} to host — syncing..."));
+                    self.sync_and_play(ctx);
+                }
                 UiMsg::Status(m) => self.set_ok(m),
                 UiMsg::Error(e) => {
                     self.busy = None;
                     self.progress = None;
+                    self.watching = false;
                     self.set_err(e);
                 }
                 UiMsg::HostSwapDone {
@@ -402,13 +409,7 @@ impl App {
     }
 
     /// Opens an OS YAML file picker inside a Tokio runtime on a background thread.
-    fn pick_yamls_async(
-        &self,
-        ctx: &egui::Context,
-        kind: PickKind,
-        title: &'static str,
-        multi: bool,
-    ) {
+    fn pick_yaml_async(&self, ctx: &egui::Context, kind: PickKind, title: &'static str) {
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
@@ -421,22 +422,13 @@ impl App {
                 return;
             };
             let picked: Vec<PathBuf> = rt.block_on(async move {
-                let dlg = rfd::AsyncFileDialog::new()
+                rfd::AsyncFileDialog::new()
                     .set_title(title)
-                    .add_filter("Archipelago YAML", &["yaml", "yml"]);
-                if multi {
-                    dlg.pick_files()
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|h| h.path().to_path_buf())
-                        .collect()
-                } else {
-                    dlg.pick_file()
-                        .await
-                        .map(|h| vec![h.path().to_path_buf()])
-                        .unwrap_or_default()
-                }
+                    .add_filter("Archipelago YAML", &["yaml", "yml"])
+                    .pick_file()
+                    .await
+                    .map(|h| vec![h.path().to_path_buf()])
+                    .unwrap_or_default()
             });
             if !picked.is_empty() {
                 let _ = tx.send(UiMsg::PickedFiles(kind, picked));
@@ -522,7 +514,8 @@ impl App {
             }
         };
 
-        self.settings.last_code = Some(code_str);
+        self.settings.last_code = Some(code_str.clone());
+        self.last_synced_code = Some(code_str);
         let _ = self.settings.save();
         let slot = (!self.slot_str.trim().is_empty()).then(|| self.slot_str.trim().to_owned());
 
@@ -565,23 +558,77 @@ impl App {
                     let _ = tx.send(UiMsg::Done);
                     repaint.request_repaint();
                     if let Ok(store) = Store::open(&store_path) {
-                        let _ = sync::watch(
+                        let tx_watch = tx.clone();
+                        let repaint_watch = repaint.clone();
+                        let _ = sync::watch_with_callback(
                             &code,
                             None,
                             &ap_env.root,
                             &store,
                             slot.as_deref(),
-                            Duration::from_secs(10),
+                            Duration::from_secs(4),
                             &new_watch_stop,
+                            move |pack| {
+                                let _ = tx_watch.send(UiMsg::PackLoaded(Box::new(pack.clone())));
+                                let _ = tx_watch.send(UiMsg::Status(format!(
+                                    "Auto-synced '{}' (epoch {}).",
+                                    pack.name, pack.room.epoch
+                                )));
+                                repaint_watch.request_repaint();
+                            },
                         );
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::Error(e.message));
-                    repaint.request_repaint();
+                    if !new_watch_stop.load(Ordering::Relaxed) {
+                        let _ = tx.send(UiMsg::Error(e.message));
+                        repaint.request_repaint();
+                    }
                 }
             }
         });
+    }
+
+    fn maybe_auto_sync(&mut self, ctx: &egui::Context) {
+        if self.mode != Mode::Play || self.busy.is_some() {
+            return;
+        }
+        let trimmed = self.room_code_input.trim();
+        if trimmed.is_empty() || self.last_synced_code.as_deref() == Some(trimmed) {
+            return;
+        }
+        if RoomCode::parse(trimmed).is_ok() && self.resolved_ap_env().is_ok() {
+            self.sync_and_play(ctx);
+        }
+    }
+
+    /// Finds the synced patch file (e.g. `.apmc`, `.apz5`, `.apbp`) for the player's slot.
+    fn synced_patch_for_slot(&self) -> Option<PathBuf> {
+        let ap_env = self.resolved_ap_env().ok()?;
+        let pack = self.loaded_pack.as_ref()?;
+        let patches: Vec<(&Option<String>, PathBuf)> = pack
+            .files
+            .iter()
+            .filter(|e| e.kind == FileKind::Patch)
+            .map(|e| (&e.slot_name, ap_env.root.join(&e.path)))
+            .filter(|(_, p)| p.is_file())
+            .collect();
+        if patches.is_empty() {
+            return None;
+        }
+        let wanted = self.slot_str.trim();
+        if !wanted.is_empty() {
+            if let Some((_, p)) = patches
+                .iter()
+                .find(|(s, _)| s.as_deref().is_some_and(|n| fold(n) == fold(wanted)))
+            {
+                return Some(p.clone());
+            }
+        }
+        if patches.len() == 1 {
+            return Some(patches[0].1.clone());
+        }
+        None
     }
 
     fn upload_yaml_file(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -596,6 +643,22 @@ impl App {
             self.set_err(format!("File not found: {}", path.display()));
             return;
         }
+        // Auto-fill Slot name from the dropped/selected .yaml file.
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let fname = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let (player_name, _) = host::parse_yaml_summary(&text, &fname);
+            if !player_name.is_empty() {
+                self.slot_str = player_name;
+                self.save_settings();
+            }
+        }
+        self.watch_stop.store(true, Ordering::Relaxed);
+        CANCELLED.store(true, Ordering::Relaxed);
+        self.watching = false;
         self.busy = Some("Sending YAML...".into());
         self.error = None;
         let tx = self.tx.clone();
@@ -603,8 +666,7 @@ impl App {
         std::thread::spawn(move || {
             match peer::upload_yaml(&code, None, &path, None) {
                 Ok(name) => {
-                    let _ = tx.send(UiMsg::Status(format!("Sent {name} to host.")));
-                    let _ = tx.send(UiMsg::Done);
+                    let _ = tx.send(UiMsg::YamlUploaded(name));
                 }
                 Err(e) => {
                     let _ = tx.send(UiMsg::Error(e.message));
@@ -637,6 +699,7 @@ impl App {
     // ---------------- Host Actions ----------------
 
     fn start_host(&mut self, ctx: &egui::Context) {
+        CANCELLED.store(false, Ordering::Relaxed);
         self.save_settings();
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
@@ -1076,6 +1139,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages(ctx);
         self.handle_dropped_files(ctx);
+        self.maybe_auto_sync(ctx);
 
         if self.busy.is_some()
             || self.watching
@@ -1096,6 +1160,14 @@ impl eframe::App for App {
                     .selectable_value(&mut self.mode, Mode::Host, "Host")
                     .clicked()
                 {
+                    // Never let an in-flight Play auto-sync block switching to Host.
+                    if self.busy.as_deref() == Some("Syncing...") {
+                        CANCELLED.store(true, Ordering::Relaxed);
+                        self.watch_stop.store(true, Ordering::Relaxed);
+                        self.watching = false;
+                        self.busy = None;
+                        self.progress = None;
+                    }
                     self.refresh_host_roster();
                 }
             });
@@ -1147,8 +1219,8 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     if self.logs.is_empty() && self.error.is_none() {
                         let hint = match self.mode {
-                            Mode::Play => "Paste your host's room code and click Sync, or drop a .yaml file onto this window.",
-                            Mode::Host => "Click Start hosting to get a room code, add .yaml files, then click Generate world (or Cog-Swap).",
+                            Mode::Play => "Paste your host's room code or drop your .yaml file onto this window — files sync automatically.",
+                            Mode::Host => "Click Start hosting to get a room code, drop your own .yaml if you're playing, then click Generate world.",
                         };
                         ui.weak(hint);
                     }
@@ -1233,11 +1305,17 @@ impl App {
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let has_code = !self.room_code_input.trim().is_empty();
+            let has_code = RoomCode::parse(self.room_code_input.trim()).is_ok();
+            let can_send_yaml = has_code && (idle || self.busy.as_deref() == Some("Syncing..."));
             if ui
-                .add_enabled(idle && has_code, egui::Button::new("Sync"))
+                .add_enabled(can_send_yaml, egui::Button::new("Send .yaml..."))
+                .on_hover_text("Pick a .yaml file (or drag & drop one anywhere onto this window).")
                 .clicked()
             {
+                self.pick_yaml_async(ctx, PickKind::ClientYaml, "Choose Your Player YAML");
+            }
+
+            if has_code && !self.watching && idle && ui.button("Reconnect").clicked() {
                 self.sync_and_play(ctx);
             }
 
@@ -1252,16 +1330,10 @@ impl App {
                 self.disable_pack();
             }
 
-            if ui
-                .add_enabled(idle && has_code, egui::Button::new("Send .yaml..."))
-                .on_hover_text("Pick a .yaml file (or drag & drop one onto this window).")
-                .clicked()
-            {
-                self.pick_yamls_async(ctx, PickKind::ClientYaml, "Choose Your Player YAML", false);
-            }
-
             if self.watching {
-                ui.weak("auto-sync on");
+                ui.weak("auto-sync on (drop .yaml to send)");
+            } else if has_code {
+                ui.weak("drop .yaml anywhere to send & sync");
             }
         });
 
@@ -1271,6 +1343,7 @@ impl App {
                 Some(t) => format!("localhost:{}", t.local_addr.port()),
                 None => pack.room.server_address.clone(),
             };
+            let synced_patch = self.synced_patch_for_slot();
             ui.horizontal(|ui| {
                 ui.label("Server:");
                 ui.monospace(&addr);
@@ -1285,9 +1358,26 @@ impl App {
                 if ui.button(copy_lbl).clicked() {
                     self.copy_text(ctx, "addr", &addr);
                 }
-                if ui.button("Launch Archipelago").clicked() {
-                    match self.resolved_ap_env().and_then(|e| e.launch_launcher()) {
-                        Ok(()) => self.set_ok("Launched Archipelago."),
+                let launch_resp = ui.button("Launch Archipelago");
+                let launch_resp = if let Some(p) = &synced_patch {
+                    let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                    launch_resp.on_hover_text(format!("Opens {fname} directly in Archipelago."))
+                } else {
+                    launch_resp
+                };
+                if launch_resp.clicked() {
+                    match self
+                        .resolved_ap_env()
+                        .and_then(|e| e.launch_launcher(synced_patch.as_deref()))
+                    {
+                        Ok(()) => {
+                            if let Some(p) = &synced_patch {
+                                let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                                self.set_ok(format!("Launched Archipelago with {fname}."));
+                            } else {
+                                self.set_ok("Launched Archipelago.");
+                            }
+                        }
                         Err(e) => self.set_err(e.message),
                     }
                 }
@@ -1297,6 +1387,10 @@ impl App {
                     }
                 }
             });
+            if let Some(p) = &synced_patch {
+                let fname = p.file_name().unwrap_or_default().to_string_lossy();
+                ui.weak(format!("Patch ready: {fname} (opens on Launch)"));
+            }
 
             if !pack.room.active_players.is_empty() {
                 ui.horizontal_wrapped(|ui| {
@@ -1310,6 +1404,9 @@ impl App {
                         if ui.selectable_label(selected, lbl).clicked() {
                             self.slot_str = p.name.clone();
                             self.save_settings();
+                            if self.watching && idle {
+                                self.sync_and_play(ctx);
+                            }
                         }
                     }
                 });
@@ -1451,13 +1548,7 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.strong(format!("Players ({})", self.staged_yamls.len()));
-            if ui.button("Add .yaml...").clicked() {
-                self.pick_yamls_async(ctx, PickKind::HostYamls, "Add Player YAML File(s)", true);
-            }
-            if ui.button("Refresh").clicked() {
-                self.refresh_host_roster();
-            }
-            ui.weak("(or drag & drop .yaml files)");
+            ui.weak("Drop your .yaml here — friends' .yamls appear automatically");
         });
 
         let mut to_remove: Option<String> = None;
