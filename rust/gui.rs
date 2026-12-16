@@ -31,11 +31,21 @@ enum Mode {
 
 type LogHandle = Arc<Mutex<VecDeque<String>>>;
 
+enum PickKind {
+    ApFolder,
+    StoreFolder,
+    SessionFolder,
+    ClientYaml,
+    HostYamls,
+}
+
 enum UiMsg {
     Log(String),
     Progress(String, f32),
     PackLoaded(Box<Pack>),
     TunnelReady(PeerTunnel),
+    PickedFolder(PickKind, PathBuf),
+    PickedFiles(PickKind, Vec<PathBuf>),
     Status(String),
     Error(String),
     HostSwapDone {
@@ -276,7 +286,7 @@ impl App {
             .is_some_and(|(k, until)| k == key && Instant::now() < *until)
     }
 
-    fn drain_messages(&mut self) {
+    fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 UiMsg::Log(l) => self.push_log(l),
@@ -286,6 +296,30 @@ impl App {
                     self.push_log(format!("Tunnel open on localhost:{}", t.local_addr.port()));
                     self.tunnel = Some(t);
                 }
+                UiMsg::PickedFolder(kind, dir) => match kind {
+                    PickKind::ApFolder => {
+                        self.ap_root_str = dir.to_string_lossy().into_owned();
+                        self.save_settings();
+                    }
+                    PickKind::StoreFolder => {
+                        self.store_str = dir.to_string_lossy().into_owned();
+                        self.save_settings();
+                    }
+                    PickKind::SessionFolder => {
+                        self.session_dir_str = dir.to_string_lossy().into_owned();
+                        self.refresh_host_roster();
+                    }
+                    _ => {}
+                },
+                UiMsg::PickedFiles(kind, paths) => match kind {
+                    PickKind::ClientYaml => {
+                        if let Some(first) = paths.into_iter().next() {
+                            self.upload_yaml_file(ctx, first);
+                        }
+                    }
+                    PickKind::HostYamls => self.add_host_yamls(paths),
+                    _ => {}
+                },
                 UiMsg::Status(m) => self.set_ok(m),
                 UiMsg::Error(e) => {
                     self.busy = None;
@@ -346,6 +380,78 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Opens an OS folder picker inside a Tokio runtime on a background thread (required for
+    /// Linux `xdg-portal` / `zbus`, and keeps the UI responsive on all platforms).
+    fn pick_folder_async(&self, ctx: &egui::Context, kind: PickKind, title: &'static str) {
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = tx.send(UiMsg::Error("Could not start dialog runtime.".into()));
+                repaint.request_repaint();
+                return;
+            };
+            let picked = rt.block_on(async move {
+                rfd::AsyncFileDialog::new()
+                    .set_title(title)
+                    .pick_folder()
+                    .await
+                    .map(|h| h.path().to_path_buf())
+            });
+            if let Some(dir) = picked {
+                let _ = tx.send(UiMsg::PickedFolder(kind, dir));
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    /// Opens an OS YAML file picker inside a Tokio runtime on a background thread.
+    fn pick_yamls_async(
+        &self,
+        ctx: &egui::Context,
+        kind: PickKind,
+        title: &'static str,
+        multi: bool,
+    ) {
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = tx.send(UiMsg::Error("Could not start dialog runtime.".into()));
+                repaint.request_repaint();
+                return;
+            };
+            let picked: Vec<PathBuf> = rt.block_on(async move {
+                let dlg = rfd::AsyncFileDialog::new()
+                    .set_title(title)
+                    .add_filter("Archipelago YAML", &["yaml", "yml"]);
+                if multi {
+                    dlg.pick_files()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|h| h.path().to_path_buf())
+                        .collect()
+                } else {
+                    dlg.pick_file()
+                        .await
+                        .map(|h| vec![h.path().to_path_buf()])
+                        .unwrap_or_default()
+                }
+            });
+            if !picked.is_empty() {
+                let _ = tx.send(UiMsg::PickedFiles(kind, picked));
+                repaint.request_repaint();
+            }
+        });
     }
 
     fn save_settings(&mut self) {
@@ -978,7 +1084,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_messages();
+        self.drain_messages(ctx);
         self.handle_dropped_files(ctx);
 
         if self.busy.is_some()
@@ -1065,7 +1171,7 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn ui_ap_folder_row(&mut self, ui: &mut egui::Ui) {
+    fn ui_ap_folder_row(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.label("Archipelago folder");
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 108.0).max(120.0);
@@ -1075,10 +1181,11 @@ impl App {
                     .hint_text("folder containing custom_worlds"),
             );
             if ui.button("Browse").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.ap_root_str = dir.to_string_lossy().into_owned();
-                    self.save_settings();
-                }
+                self.pick_folder_async(
+                    ctx,
+                    PickKind::ApFolder,
+                    "Choose Archipelago / MultiworldGG Folder",
+                );
             }
             if ui.button("Auto").clicked() {
                 if let Some(p) = ap_env::auto_detect() {
@@ -1099,16 +1206,13 @@ impl App {
             .num_columns(2)
             .spacing([8.0, 5.0])
             .show(ui, |ui| {
-                self.ui_ap_folder_row(ui);
+                self.ui_ap_folder_row(ctx, ui);
                 ui.label("Cache folder");
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 64.0).max(120.0);
                     ui.add(egui::TextEdit::singleline(&mut self.store_str).desired_width(w));
                     if ui.button("Browse").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.store_str = dir.to_string_lossy().into_owned();
-                            self.save_settings();
-                        }
+                        self.pick_folder_async(ctx, PickKind::StoreFolder, "Choose Cache Folder");
                     }
                 });
                 ui.end_row();
@@ -1163,12 +1267,7 @@ impl App {
                 .on_hover_text("Pick a .yaml file (or drag & drop one onto this window).")
                 .clicked()
             {
-                if let Some(file) = rfd::FileDialog::new()
-                    .add_filter("YAML", &["yaml", "yml"])
-                    .pick_file()
-                {
-                    self.upload_yaml_file(ctx, file);
-                }
+                self.pick_yamls_async(ctx, PickKind::ClientYaml, "Choose Your Player YAML", false);
             }
 
             if self.watching {
@@ -1237,7 +1336,7 @@ impl App {
             .num_columns(2)
             .spacing([8.0, 5.0])
             .show(ui, |ui| {
-                self.ui_ap_folder_row(ui);
+                self.ui_ap_folder_row(ctx, ui);
                 ui.label("Session folder");
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 64.0).max(120.0);
@@ -1249,10 +1348,11 @@ impl App {
                         .add_enabled(!hosting, egui::Button::new("Browse"))
                         .clicked()
                     {
-                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                            self.session_dir_str = d.to_string_lossy().into_owned();
-                            self.refresh_host_roster();
-                        }
+                        self.pick_folder_async(
+                            ctx,
+                            PickKind::SessionFolder,
+                            "Choose Session Folder",
+                        );
                     }
                 });
                 ui.end_row();
@@ -1365,12 +1465,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.strong(format!("Players ({})", self.staged_yamls.len()));
             if ui.button("Add .yaml...").clicked() {
-                if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("YAML", &["yaml", "yml"])
-                    .pick_files()
-                {
-                    self.add_host_yamls(files);
-                }
+                self.pick_yamls_async(ctx, PickKind::HostYamls, "Add Player YAML File(s)", true);
             }
             if ui.button("Refresh").clicked() {
                 self.refresh_host_roster();
