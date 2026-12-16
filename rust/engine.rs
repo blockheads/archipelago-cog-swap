@@ -244,14 +244,28 @@ impl EngineRunner {
 mod tests {
     use super::*;
 
+    fn test_python() -> &'static str {
+        for cand in ["python3", "python"] {
+            if Command::new(cand)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return cand;
+            }
+        }
+        "python3"
+    }
+
     #[test]
     fn rust_python_ipc_inspect_roundtrip() {
+        let py = test_python();
         let engine_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("engine");
         let tmp = tempfile::tempdir().unwrap();
         let md_path = tmp.path().join("test.archipelago");
 
         // Create a valid .archipelago using our Python helper, then inspect it via EngineRunner.
-        let status = Command::new("python3")
+        let status = Command::new(py)
             .env("PYTHONPATH", &engine_dir)
             .arg("-c")
             .arg(format!(
@@ -265,7 +279,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let runner = EngineRunner::new(PathBuf::from("python3"), engine_dir);
+        let runner = EngineRunner::new(PathBuf::from(py), engine_dir);
         let res = runner.inspect(None, &md_path, None).unwrap();
         assert_eq!(res.seed_name.as_deref(), Some("IPC_TEST"));
         assert_eq!(res.player_count, 1);

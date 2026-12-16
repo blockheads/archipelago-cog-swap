@@ -204,6 +204,19 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 mod tests {
     use super::*;
 
+    fn test_python() -> &'static str {
+        for cand in ["python3", "python"] {
+            if Command::new(cand)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return cand;
+            }
+        }
+        "python3"
+    }
+
     #[test]
     fn supervises_mock_multiserver_save_and_restart() {
         let tmp = tempfile::tempdir().unwrap();
@@ -219,7 +232,7 @@ mod tests {
 
         let cfg = ServerConfig {
             cmd: ServerCommand::PythonScript {
-                python: PathBuf::from("python3"),
+                python: PathBuf::from(test_python()),
                 script,
             },
             multidata: md.clone(),

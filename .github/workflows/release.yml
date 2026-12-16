@@ -1,0 +1,83 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bin: acs-linux-x86_64, bundle: acs-host-linux-x86_64.tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, bin: acs-windows-x86_64.exe, bundle: acs-host-windows-x86_64.zip }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - shell: bash
+        run: |
+          mkdir -p out stage
+          src="target/${{ matrix.target }}/release/acs"
+          [[ "${{ matrix.target }}" == *windows* ]] && src="$src.exe"
+          cp "$src" "out/${{ matrix.bin }}"
+          "./out/${{ matrix.bin }}" --version
+
+          # Host bundle: binary + Python cog-swap engine + README in one archive.
+          cp "$src" stage/
+          cp -r engine README.md stage/
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            powershell -Command "Compress-Archive -Path stage/* -DestinationPath out/${{ matrix.bundle }}"
+          else
+            chmod +x "out/${{ matrix.bin }}" stage/acs
+            tar -czf "out/${{ matrix.bundle }}" -C stage .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: out/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          chmod +x acs-linux-* || true
+          sha256sum * > SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' \
+            '### Downloads' \
+            '' \
+            '**Players (no Python required — download & double-click):**' \
+            '- **Windows:** `acs-windows-x86_64.exe`' \
+            '- **Linux:** `acs-linux-x86_64`' \
+            '' \
+            '**Hosts (includes the `engine/` Python `/cog-swap` rebalancer alongside the binary):**' \
+            '- **Windows:** `acs-host-windows-x86_64.zip`' \
+            '- **Linux:** `acs-host-linux-x86_64.tar.gz`' \
+            '' \
+            '`SHA256SUMS` lists SHA-256 checksums for all release files. See the [README](https://github.com/blockheads/archipelago-cog-swap#readme) for usage instructions.' \
+            > release_notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Archipelago Cog Swap $GITHUB_REF_NAME" \
+            --notes-file release_notes.md
