@@ -1,86 +1,54 @@
-# Archipelago Cog Swap (`acs`)
+# Archipelago Cog Swap
 
-A dead-simple wrapper around any **Archipelago** or **MultiworldGG** installation:
-
-1. **Zero-Friction Sync & Zero Port Forwarding:** One person clicks **Start Hosting** and shares a single Room Code. Friends paste that code to auto-sync the host's `.apworld` files & patches, drop their `.yaml` right onto the window, and connect to `localhost:38281` over an automatic `iroh` P2P tunnel (no router port-forwarding needed).
-2. **`/cog-swap` Mid-Seed Rebalancing:** Add players, remove players, or swap games **mid-run** while everyone else keeps 100% of their progress (`checked_locations`, `slot_data`, `seed_name`, and `received_items`).
-
----
+Play Archipelago with friends without manually passing files around, port forwarding, or restarting your whole run when someone joins, leaves, or switches games.
 
 ## Download
 
-Grab the latest release from [**GitHub Releases (v0.2.0)**](https://github.com/blockheads/archipelago-cog-swap/releases/latest):
+Go to the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap/releases/latest) page:
 
-* **Playing with a host (no Python needed):**
-  * **Windows:** `acs-windows-x86_64.exe`
-  * **Linux:** `acs-linux-x86_64`
-* **Hosting a session (includes the `engine/` `/cog-swap` rebalancer):**
-  * **Windows:** `acs-host-windows-x86_64.zip` (unzip anywhere)
-  * **Linux:** `acs-host-linux-x86_64.tar.gz` (extract anywhere)
+* **Joining a friend's game?**
+  * **Windows:** Download `acs-windows-x86_64.exe`
+  * **Linux:** Download `acs-linux-x86_64`
+* **Hosting the game?**
+  * **Windows:** Download and unzip `acs-host-windows-x86_64.zip`
+  * **Linux:** Download and extract `acs-host-linux-x86_64.tar.gz`
 
 ---
 
-## How to Use the GUI
+## Joining a Game (Friends)
 
-### For Players (Friends Joining a Host)
-1. **Open `acs`:**
+1. **Open the app**
    * **Windows:** Double-click `acs-windows-x86_64.exe`.
-   * **Linux:** Make it executable once (`chmod +x acs-linux-x86_64`), then double-click it or run `./acs-linux-x86_64`.
-2. **First run only (if not auto-detected):** If **Setup (Required!)** is open at the top, click **Browse...** and pick your Archipelago / MultiworldGG folder, then click **Save Setup**.
-3. **Send your `.yaml` (if joining or switching games):**
-   * Paste the **Room Code** your host gave you.
-   * **Drag & drop your `.yaml` file anywhere onto the window** (or click **Pick .yaml File...**). It uploads to the host automatically.
-4. **Sync & Play:**
+   * **Linux:** Right-click `acs-linux-x86_64` → Properties → Allow executing as program (or run `chmod +x acs-linux-x86_64` once), then double-click it.
+2. **Pick your Archipelago folder** *(only if asked)*
+   * If you see **Setup (Required!)**, click **Browse...**, pick your Archipelago folder, and click **Save Setup**.
+3. **Paste the Room Code**
+   * Paste the code your host sent you into the **Room Code** box.
+4. **Send your `.yaml` file**
+   * Drag & drop your `.yaml` file straight onto the window (or click **Pick .yaml File...**).
+5. **Sync & Play**
    * Click the big green **Sync & Play** button.
-   * `acs` downloads the host's `.apworld`s + your slot patch, enables background **Auto-Sync** (for future Cog-Swaps), and opens a local tunnel (`TUNNELED ✓`).
-   * Click **Copy Address** (usually `localhost:38281`) and **Launch Archipelago**, then connect your game client to that address! *(Click **Open Patches** if your game uses a ROM patch file.)*
-5. **When you're done playing:** Click **Restore My Archipelago** to put your original `custom_worlds/` folder back exactly as it was.
+   * Once it says **Ready**, click **Copy Address** and **Launch Archipelago**, then paste that address (`localhost:38281`) into your game client and connect!
+   * *(Keep this window open while playing — it keeps your connection working and auto-updates your files if the host runs Cog-Swap.)*
+6. **When you're done**
+   * Click **Restore My Archipelago** to put your own files back how they were.
 
 ---
 
-### For the Host
-> **Host requirement:** Point Setup at a Python-capable Archipelago/MultiworldGG installation (so `/cog-swap` can load `.apworld` logic) and run `acs` from the unzipped `acs-host-*` bundle (with `engine/` next to the binary).
+## Hosting a Game
 
-1. **Open `acs`** (double-click `acs.exe` / `./acs`) and click the **Host** button at the top.
-2. **Start Hosting:**
-   * Give your room a name (keep **Auto-tunnel (no port forwarding)** checked so nobody has to touch router settings).
-   * Click **Start Hosting**, then click **Copy Code for Friends** and paste it in Discord.
-3. **Collect Players:**
-   * **Drag & drop `.yaml` files onto the window** (or click **+ Add .yaml...**), and/or let friends drag their `.yaml` files onto their own `acs` window — they appear in your **Players** list automatically.
-4. **Start the Multiworld:**
-   * Click **Generate World & Play**. `acs` generates the seed, starts Archipelago `MultiServer`, and publishes the room to friends.
-5. **Add, Remove, or Swap Players Mid-Game (`Cog-Swap`):**
-   * **Someone joins or switches games:** They drop their new `.yaml` onto their window (shows a green **`JOINING`** or amber **`SWAPPING`** badge in your list).
-   * **Someone leaves:** Click **Remove** next to their name (shows a red **`LEAVING`** badge, with a 1-click **Undo**).
-   * Click **Cog-Swap** (or **Preview (Dry-Run)** first). `acs` automatically saves `MultiServer`, rebalances all remaining checks across active players while preserving everyone's progress, restarts `MultiServer`, and auto-syncs friends to the new epoch!
-
----
-
-<details>
-<summary><strong>CLI Reference & Building from Source</strong></summary>
-
-### CLI Commands
-```bash
-# Configure paths
-acs setup --ap-root /path/to/Archipelago
-
-# Host (with automatic iroh tunnel + MultiServer supervision)
-acs generate acs_session
-acs host acs_session --name "Friday Multiworld"
-
-# Player
-acs push-yaml my_game.yaml <ROOM_CODE>
-acs join <ROOM_CODE> --slot Alice --watch
-acs disable
-```
-
-### Build & Test from Source
-```bash
-cargo build --release
-cargo test
-PYTHONPATH=engine pytest engine/tests/ -v
-```
-
-</details>
-
-GPL-3.0-or-later.
+1. **Open the app**
+   * Double-click `acs` inside the folder you unzipped, then click **Host** at the top.
+   * If asked, pick your Archipelago folder under **Setup** (hosting needs an Archipelago folder with Python installed).
+2. **Start your room**
+   * Type a **Room Name** and click **Start Hosting** (leave **Auto-tunnel** checked so you don't have to port forward).
+   * Click **Copy Code for Friends** and send it to your group.
+3. **Add players**
+   * Drag & drop `.yaml` files onto the window (or click **+ Add .yaml...**).
+   * Friends can also drag their own `.yaml` onto their window — they'll pop into your **Players** list automatically.
+4. **Start playing**
+   * Click **Generate World & Play**. Your server starts automatically and friends can connect right away.
+5. **Someone joins, leaves, or wants to switch games mid-run?**
+   * **Joining / Switching games:** Have them drop their new `.yaml` onto their window (you'll see a **`JOINING`** or **`SWAPPING`** tag next to their name).
+   * **Leaving:** Click **Remove** next to their name (you can click **Undo** if you change your mind).
+   * Click **Cog-Swap**. Everyone keeps their progress, all remaining checks rebalance automatically, the server restarts in a couple seconds, and friends just reconnect!
