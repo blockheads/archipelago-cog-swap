@@ -6,7 +6,7 @@ use archipelago_cog_swap::{
     deploy::{DeployState, Target},
     engine::EngineRunner,
     host::HostSession,
-    peer::{self, PeerServer, RoomCode, SharedState, YamlInbox},
+    peer::{self, PeerServer, PeerTunnel, RoomCode, SharedState, YamlInbox},
     server::{ServerConfig, ServerSupervisor},
     size,
     store::Store,
@@ -81,6 +81,9 @@ enum Command {
         /// Run P2P file sync + YAML inbox only without launching MultiServer.
         #[arg(long)]
         no_server: bool,
+        /// Disable automatic iroh MultiServer tunneling (requires port-forwarding --port instead).
+        #[arg(long)]
+        no_tunnel: bool,
         /// Include YAML templates from <ap_root>/acs_templates in the synced pack.
         #[arg(long)]
         templates: bool,
@@ -119,6 +122,19 @@ enum Command {
         /// Polling interval in seconds when --watch is enabled.
         #[arg(long, default_value_t = 10)]
         interval: u64,
+        /// Local port to expose the iroh MultiServer tunnel on when --watch is active (default: 38281).
+        #[arg(long, default_value_t = 38281)]
+        tunnel_port: u16,
+        #[arg(long, hide = true)]
+        peer_address: Option<SocketAddr>,
+    },
+    /// Open a local TCP tunnel (default localhost:38281) over iroh to the host's MultiServer.
+    Tunnel {
+        /// Host room code (defaults to last joined code).
+        code: Option<String>,
+        /// Local port for your Archipelago game client to connect to.
+        #[arg(long, default_value_t = 38281)]
+        port: u16,
         #[arg(long, hide = true)]
         peer_address: Option<SocketAddr>,
     },
@@ -315,12 +331,14 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             p2p_port,
             password,
             no_server,
+            no_tunnel,
             templates,
             bind,
         } => {
             let ap_env = resolve_ap(&settings)?;
             let engine = resolve_engine(&settings, &ap_env).ok();
             let host_session = HostSession::open(&session)?;
+            let tunnel_enabled = !no_server && !no_tunnel;
             let server_address = address.unwrap_or_else(|| format!("127.0.0.1:{port}"));
 
             let published = host_session.build_published(
@@ -329,6 +347,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                 &name,
                 &server_address,
                 password.is_some(),
+                tunnel_enabled,
                 templates,
             )?;
             let key = host_session.key()?;
@@ -339,6 +358,12 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                 on_received: None,
             };
             let shared = SharedState::new(published, Some(inbox))?;
+            if tunnel_enabled {
+                shared.set_tunnel_target(Some((
+                    SocketAddr::from(([127, 0, 0, 1], port)),
+                    Some(token.clone()),
+                )));
+            }
             let peer_server = PeerServer::start(key, shared.clone(), bind, p2p_port)?;
             let room_code = RoomCode::format(&peer_server.endpoint_id, Some(&token));
 
@@ -346,7 +371,11 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             eprintln!("  Archipelago Cog Swap Host Running");
             eprintln!("  Session:   {}", host_session.dir.display());
             eprintln!("  Room Code: {room_code}");
-            eprintln!("  AP Server: {server_address}");
+            if tunnel_enabled {
+                eprintln!("  AP Server: tunneled over iroh (friends connect to localhost:38281 — zero port forwarding!)");
+            } else {
+                eprintln!("  AP Server: {server_address}");
+            }
             eprintln!("  Commands:  /cog-swap [--dry-run] | /roster | /remove <name> | /generate | /sync-refresh | /quit");
             eprintln!("========================================================");
 
@@ -422,6 +451,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                         &name,
                         &server_address,
                         password.is_some(),
+                        tunnel_enabled,
                         templates,
                     ) {
                         Ok(p) => {
@@ -453,6 +483,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                                 &name,
                                 &server_address,
                                 password.is_some(),
+                                tunnel_enabled,
                                 templates,
                             ) {
                                 let _ = shared.update(p);
@@ -503,6 +534,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                                     &name,
                                     &server_address,
                                     password.is_some(),
+                                    tunnel_enabled,
                                     templates,
                                 ) {
                                     let _ = shared.update(p);
@@ -556,6 +588,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             slot,
             watch,
             interval,
+            tunnel_port,
             peer_address,
         } => {
             let room_code = resolve_code(code.clone(), &settings)?;
@@ -576,6 +609,28 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             )?;
 
             if watch {
+                let _tunnel = if store
+                    .pack()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.room.tunnel_enabled)
+                {
+                    match PeerTunnel::start(room_code.clone(), peer_address, tunnel_port) {
+                        Ok(t) => {
+                            eprintln!(
+                                "MultiServer tunnel active -> connect your game client to localhost:{}",
+                                t.local_addr.port()
+                            );
+                            Some(t)
+                        }
+                        Err(e) => {
+                            eprintln!("Could not open tunnel: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_ctrlc = stop.clone();
                 let _ = ctrlc::set_handler(move || {
@@ -595,6 +650,24 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                 )?;
             }
             Ok(json!(summary))
+        }
+
+        Command::Tunnel {
+            code,
+            port,
+            peer_address,
+        } => {
+            let room_code = resolve_code(code, &settings)?;
+            let tunnel = PeerTunnel::start(room_code, peer_address, port)?;
+            let local_port = tunnel.local_addr.port();
+            eprintln!(
+                "Tunnel open -> connect your Archipelago game client to localhost:{local_port} (Ctrl-C to stop)"
+            );
+            while !archipelago_cog_swap::CANCELLED.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            tunnel.shutdown()?;
+            Ok(json!({"local_port": local_port, "stopped": true}))
         }
 
         Command::PushYaml {

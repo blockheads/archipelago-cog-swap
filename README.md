@@ -2,8 +2,14 @@
 
 A hybrid Rust + host-only Python wrapper around any generic **Archipelago** (or **MultiworldGG**) installation:
 
-1. **Zero-friction Host-to-Client Sync (`iroh` P2P):** One person hosts and shares a room code. Friends automatically sync the host's exact `custom_worlds/*.apworld` files, per-slot patch files, and room connection info—reversibly, without overwriting their own Archipelago setup. Friends can also push `.yaml` files directly to the host (auto-accepted into `Players/`).
+1. **Zero-Friction Host-to-Client Sync & Zero Port Forwarding (`iroh` P2P):** One person clicks **Start Hosting** and shares a single room code. Friends paste that code to automatically sync the host's exact `custom_worlds/*.apworld` files & per-slot patches, push their `.yaml` via drag-and-drop, **and connect straight to the host's `MultiServer` at `localhost:38281` over an automatic `iroh` tunnel** — no router port-forwarding or IP hunting required.
 2. **`/cog-swap` Mid-Seed Rebalancing:** Add players, remove departing players, or let players swap games **mid-multiworld** without losing anyone's progress. Continuing players keep their `checked_locations`, `slot_data`, `seed_name`, and prefix-identical `received_items`; all remaining unreceived items (including items formerly sitting inside a departed player's world) are logically rebalanced across the active players' remaining unchecked locations.
+
+## Download
+
+Grab the latest release from [GitHub Releases](https://github.com/blockheads/archipelago-cog-swap/releases/latest):
+* **Players (no Python required — download & double-click):** `acs-windows-x86_64.exe` (Windows) or `acs-linux-x86_64` (Linux)
+* **Hosts (includes `engine/` for `/cog-swap`):** `acs-host-windows-x86_64.zip` (Windows) or `acs-host-linux-x86_64.tar.gz` (Linux)
 
 ---
 

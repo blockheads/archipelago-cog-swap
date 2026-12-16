@@ -182,6 +182,7 @@ impl HostSession {
 
     /// Builds a `Published` pack snapshot from `<ap_root>/custom_worlds/*.apworld`,
     /// `<session>/patches/*`, and optional `<ap_root>/acs_templates/*.yaml`.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_published(
         &self,
         ap_env: &ApEnv,
@@ -189,6 +190,7 @@ impl HostSession {
         pack_name: &str,
         server_address: &str,
         has_password: bool,
+        tunnel_enabled: bool,
         include_templates: bool,
     ) -> Result<Published> {
         let host_id = self.key()?.public().to_string();
@@ -290,6 +292,7 @@ impl HostSession {
             room: RoomInfo {
                 server_address: server_address.to_owned(),
                 has_password,
+                tunnel_enabled,
                 epoch: self.current_epoch(),
                 seed_name,
                 active_players,
@@ -479,7 +482,15 @@ mod tests {
 
         let ap_env = ApEnv::from_root(&ap_root, None).unwrap();
         let pub_pack = session
-            .build_published(&ap_env, None, "Test Run", "127.0.0.1:38281", false, false)
+            .build_published(
+                &ap_env,
+                None,
+                "Test Run",
+                "127.0.0.1:38281",
+                false,
+                true,
+                false,
+            )
             .unwrap();
         assert_eq!(pub_pack.pack.files.len(), 2);
         assert_eq!(pub_pack.pack.files[1].slot_name.as_deref(), Some("Alice"));

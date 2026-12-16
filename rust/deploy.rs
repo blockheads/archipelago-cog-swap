@@ -465,6 +465,7 @@ mod tests {
             room: RoomInfo {
                 server_address: "localhost:38281".into(),
                 has_password: false,
+                tunnel_enabled: false,
                 epoch: 1,
                 seed_name: None,
                 active_players: vec![],

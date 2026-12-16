@@ -20,6 +20,10 @@ pub struct RoomInfo {
     /// Address players connect their Archipelago game clients to (e.g. `my-host.com:38281`).
     pub server_address: String,
     pub has_password: bool,
+    /// When true, the host tunnels Archipelago MultiServer traffic over iroh (zero port forwarding;
+    /// clients connect locally to `localhost:<port>` opened by `acs`).
+    #[serde(default)]
+    pub tunnel_enabled: bool,
     /// Monotonically incremented on every `/cog-swap` so clients detect and auto-sync changes.
     pub epoch: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +166,7 @@ mod tests {
             room: RoomInfo {
                 server_address: "example.com:38281".into(),
                 has_password: false,
+                tunnel_enabled: false,
                 epoch: 1,
                 seed_name: Some("123456".into()),
                 active_players: vec![],

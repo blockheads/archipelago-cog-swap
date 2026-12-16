@@ -46,6 +46,7 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
             "127.0.0.1:38281",
             false,
             false,
+            false,
         )
         .unwrap();
     let token = session.token().unwrap();
@@ -154,6 +155,7 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
             None,
             "E2E Multiworld",
             "127.0.0.1:38281",
+            false,
             false,
             false,
         )

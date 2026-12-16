@@ -10,7 +10,7 @@ use archipelago_cog_swap::{
     files::fold,
     host::{HostSession, StagedYaml},
     pack::{Pack, PlayerSummary},
-    peer::{self, PeerServer, RoomCode, SharedState, YamlInbox},
+    peer::{self, PeerServer, PeerTunnel, RoomCode, SharedState, YamlInbox},
     server::{ServerConfig, ServerSupervisor},
     store::Store,
     sync, Error, Result, CANCELLED,
@@ -38,6 +38,7 @@ enum UiMsg {
     Log(String),
     Progress(String, f32),
     PackLoaded(Box<Pack>),
+    TunnelReady(PeerTunnel),
     BannerOk(String),
     BannerErr(String),
     HostSwapDone {
@@ -65,6 +66,7 @@ struct RunningHost {
     port: u16,
     password: Option<String>,
     no_server: bool,
+    tunnel_enabled: bool,
 }
 
 struct App {
@@ -83,6 +85,7 @@ struct App {
     room_code_input: String,
     slot_str: String,
     loaded_pack: Option<Pack>,
+    tunnel: Option<PeerTunnel>,
     watching: bool,
     watch_stop: Arc<AtomicBool>,
 
@@ -93,6 +96,7 @@ struct App {
     server_port_str: String,
     server_pw_str: String,
     no_server: bool,
+    use_tunnel: bool,
     staged_yamls: Vec<StagedYaml>,
     removed_yamls: Vec<StagedYaml>,
     host_pack: Option<Pack>,
@@ -260,6 +264,7 @@ impl App {
             engine_str,
             settings,
             loaded_pack,
+            tunnel: None,
             watching: false,
             watch_stop: Arc::new(AtomicBool::new(false)),
             session_dir_str: default_session.to_string_lossy().into_owned(),
@@ -268,6 +273,7 @@ impl App {
             server_port_str: "38281".into(),
             server_pw_str: String::new(),
             no_server: false,
+            use_tunnel: true,
             staged_yamls: vec![],
             removed_yamls: vec![],
             host_pack: None,
@@ -322,6 +328,13 @@ impl App {
                 UiMsg::Log(l) => self.push_log(l),
                 UiMsg::Progress(t, f) => self.progress = Some((t, f)),
                 UiMsg::PackLoaded(p) => self.loaded_pack = Some(*p),
+                UiMsg::TunnelReady(t) => {
+                    self.push_log(format!(
+                        "Direct iroh tunnel active on localhost:{} (no port forwarding needed!)",
+                        t.local_addr.port()
+                    ));
+                    self.tunnel = Some(t);
+                }
                 UiMsg::BannerOk(m) => self.set_ok(m),
                 UiMsg::BannerErr(e) => {
                     self.busy_label = None;
@@ -439,6 +452,7 @@ impl App {
                     self.pack_name_str.trim(),
                     self.server_addr_str.trim(),
                     !self.server_pw_str.trim().is_empty(),
+                    !self.no_server && self.use_tunnel,
                     false,
                 ) {
                     self.host_pack = Some(pub_pack.pack);
@@ -479,14 +493,15 @@ impl App {
         let _ = self.settings.save();
         let slot = (!self.slot_str.trim().is_empty()).then(|| self.slot_str.trim().to_owned());
 
-        // Stop any previous watcher before starting a fresh sync + auto-watch.
+        // Stop any previous watcher & tunnel before starting a fresh sync + auto-watch + auto-tunnel.
         self.watch_stop.store(true, Ordering::Relaxed);
+        self.tunnel = None;
         let new_watch_stop = Arc::new(AtomicBool::new(false));
         self.watch_stop = new_watch_stop.clone();
         self.watching = true;
 
         CANCELLED.store(false, Ordering::Relaxed);
-        self.busy_label = Some("Syncing files from host...".into());
+        self.busy_label = Some("Syncing files & opening tunnel to host...".into());
         self.banner = None;
         let tx = self.tx.clone();
         let repaint = ctx.clone();
@@ -495,12 +510,20 @@ impl App {
             let res = (|| -> Result<String> {
                 let store = Store::open(&store_path)?;
                 let sum = sync::join_and_sync(&code, None, &ap_env.root, &store, slot.as_deref())?;
+                let mut connect_str = sum.server_address.clone();
                 if let Some(p) = store.pack()? {
+                    let want_tunnel = p.room.tunnel_enabled;
                     let _ = tx.send(UiMsg::PackLoaded(Box::new(p)));
+                    if want_tunnel {
+                        if let Ok(tun) = PeerTunnel::start(code.clone(), None, 38281) {
+                            connect_str = format!("localhost:{}", tun.local_addr.port());
+                            let _ = tx.send(UiMsg::TunnelReady(tun));
+                        }
+                    }
                 }
                 Ok(format!(
-                    "Ready! Synced '{}' (Epoch {}) — connect to {}",
-                    sum.pack_name, sum.epoch, sum.server_address
+                    "Ready! Synced '{}' (Epoch {}) — connect to {connect_str}",
+                    sum.pack_name, sum.epoch
                 ))
             })();
             match res {
@@ -563,6 +586,7 @@ impl App {
     fn disable_pack(&mut self) {
         self.watch_stop.store(true, Ordering::Relaxed);
         self.watching = false;
+        self.tunnel = None;
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
             Err(e) => {
@@ -603,12 +627,14 @@ impl App {
         let password =
             (!self.server_pw_str.trim().is_empty()).then(|| self.server_pw_str.trim().to_owned());
 
+        let tunnel_enabled = !self.no_server && self.use_tunnel;
         let published = match session.build_published(
             &ap_env,
             engine.as_ref(),
             self.pack_name_str.trim(),
             self.server_addr_str.trim(),
             password.is_some(),
+            tunnel_enabled,
             true,
         ) {
             Ok(p) => p,
@@ -652,6 +678,12 @@ impl App {
                 return;
             }
         };
+        if tunnel_enabled {
+            shared.set_tunnel_target(Some((
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Some(token.clone()),
+            )));
+        }
         let peer_server = match PeerServer::start(key, shared, None, None) {
             Ok(p) => p,
             Err(e) => {
@@ -696,6 +728,7 @@ impl App {
             port,
             password,
             no_server: self.no_server,
+            tunnel_enabled,
         });
         self.refresh_host_roster();
         self.set_ok("Host is live! Copy the Room Code and send it to your friends.");
@@ -768,6 +801,7 @@ impl App {
                 rh.port,
                 rh.password.clone(),
                 rh.no_server,
+                rh.tunnel_enabled,
             )
         });
 
@@ -787,13 +821,14 @@ impl App {
                 let gen = session.generate(&ap_env, &engine, None)?;
                 let mut pack_out = None;
                 let mut logs_out = None;
-                if let Some((shared, sup_arc, pname, addr, port, pw, no_srv)) = host_ctx {
+                if let Some((shared, sup_arc, pname, addr, port, pw, no_srv, tun_en)) = host_ctx {
                     if let Ok(pub_new) = session.build_published(
                         &ap_env,
                         Some(&engine),
                         &pname,
                         &addr,
                         pw.is_some(),
+                        tun_en,
                         true,
                     ) {
                         pack_out = Some(Box::new(pub_new.pack.clone()));
@@ -879,6 +914,7 @@ impl App {
                 rh.port,
                 rh.password.clone(),
                 rh.no_server,
+                rh.tunnel_enabled,
             )
         });
 
@@ -908,7 +944,8 @@ impl App {
                         let mut pack_out = None;
                         let mut logs_out = None;
                         if !dry_run {
-                            if let Some((shared, sup_arc, pname, addr, port, pw, no_srv)) = host_ctx
+                            if let Some((shared, sup_arc, pname, addr, port, pw, no_srv, tun_en)) =
+                                host_ctx
                             {
                                 if let Ok(pub_new) = session.build_published(
                                     &ap_env,
@@ -916,6 +953,7 @@ impl App {
                                     &pname,
                                     &addr,
                                     pw.is_some(),
+                                    tun_en,
                                     true,
                                 ) {
                                     pack_out = Some(Box::new(pub_new.pack.clone()));
@@ -1403,20 +1441,27 @@ impl App {
                 ui.add_space(4.0);
 
                 // Prominent Server Address + 1-click Copy + Launch Archipelago!
+                let effective_addr = match &self.tunnel {
+                    Some(t) => format!("localhost:{}", t.local_addr.port()),
+                    None => pack.room.server_address.clone(),
+                };
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(20, 23, 30))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Server:").weak());
+                            ui.label(RichText::new("Connect to:").weak());
                             ui.label(
-                                RichText::new(&pack.room.server_address)
+                                RichText::new(&effective_addr)
                                     .strong()
                                     .monospace()
                                     .size(15.0)
                                     .color(Color32::from_rgb(130, 220, 170)),
                             );
+                            if self.tunnel.is_some() {
+                                badge(ui, "TUNNELED ✓", Color32::from_rgb(40, 140, 88));
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1438,7 +1483,7 @@ impl App {
                                         self.copy_with_feedback(
                                             ctx,
                                             "server_addr",
-                                            &pack.room.server_address,
+                                            &effective_addr,
                                         );
                                     }
                                     if ui.button("Open Patches").clicked() {
@@ -1603,37 +1648,33 @@ impl App {
                 ui.label(RichText::new("1. Start Your Host Room").strong().size(16.0));
                 ui.label(
                     RichText::new(
-                        "Starts P2P file syncing (for .apworlds & patches) and supervises your Archipelago MultiServer.",
+                        "Zero port-forwarding: friends paste one Room Code to auto-sync .apworlds and connect straight to your MultiServer over iroh.",
                     )
                     .weak()
                     .size(12.5),
                 );
                 ui.add_space(6.0);
-                egui::Grid::new("host_quick")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Room Name:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.pack_name_str)
-                                .desired_width(280.0),
-                        );
-                        ui.end_row();
-                        ui.label("Server Address:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.server_addr_str)
-                                .desired_width(280.0)
-                                .hint_text("your-ip-or-domain:38281"),
-                        );
-                        ui.end_row();
-                    });
-                egui::CollapsingHeader::new("Session Folder, Port & Password")
+                ui.horizontal(|ui| {
+                    ui.label("Room Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.pack_name_str).desired_width(260.0),
+                    );
+                    ui.checkbox(&mut self.use_tunnel, "Auto-tunnel (no port forwarding)");
+                });
+                egui::CollapsingHeader::new("Advanced (Session Folder, Direct IP, Port & Password)")
                     .default_open(false)
                     .show(ui, |ui| {
                         egui::Grid::new("host_adv")
                             .num_columns(2)
                             .spacing([10.0, 6.0])
                             .show(ui, |ui| {
+                                ui.label("Direct Address (if tunnel off):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.server_addr_str)
+                                        .desired_width(280.0)
+                                        .hint_text("your-ip-or-domain:38281"),
+                                );
+                                ui.end_row();
                                 ui.label("Session Folder:");
                                 ui.horizontal(|ui| {
                                     ui.add(
@@ -1890,6 +1931,7 @@ impl App {
                                 &rh.pack_name,
                                 &rh.server_address,
                                 rh.password.is_some(),
+                                rh.tunnel_enabled,
                                 true,
                             ) {
                                 Ok(p) => {

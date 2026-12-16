@@ -5,6 +5,7 @@
 //! - `file <hash> <offset>` -> `1` + raw bytes from offset, or `0`
 //! - `zfile <hash> <offset>` -> `1` + u64_le(compressed_size) + zstd bytes, or `2` (use `file`), or `0`
 //! - `upload_yaml <token> <size> <filename>\n<yaml bytes>` -> `1` + JSON `{"saved": "..."}` or `0` + error message
+//! - `tunnel <token>\n` -> `1` + raw bidirectional TCP tunnel to host's local Archipelago MultiServer, or `0`
 use crate::{files, pack::Pack, store::Store, Error, Result};
 use iroh::{
     endpoint::{presets, BindOpts, Connection, RelayMode},
@@ -147,6 +148,7 @@ pub struct YamlInbox {
 pub struct SharedState {
     inner: RwLock<(Published, Vec<u8>, Vec<u8>)>,
     inbox: Option<YamlInbox>,
+    tunnel_target: RwLock<Option<(SocketAddr, Option<String>)>>,
 }
 
 impl SharedState {
@@ -156,7 +158,13 @@ impl SharedState {
         Ok(Arc::new(Self {
             inner: RwLock::new((published, json, gz)),
             inbox,
+            tunnel_target: RwLock::new(None),
         }))
+    }
+
+    /// Enables or disables TCP forwarding over `iroh` to the host's local Archipelago MultiServer.
+    pub fn set_tunnel_target(&self, target: Option<(SocketAddr, Option<String>)>) {
+        *self.tunnel_target.write().unwrap() = target;
     }
 
     /// Atomically replaces the published pack (e.g., immediately after `/cog-swap`).
@@ -225,6 +233,11 @@ impl Handler {
         let (request, rest) = read_header(&mut recv).await?;
         let mut words = request.split_whitespace();
         let cmd = words.next();
+
+        if let Some(after_cmd) = request.strip_prefix("tunnel") {
+            let token = after_cmd.trim();
+            return self.handle_tunnel(send, recv, rest, token).await;
+        }
 
         if let Some(after_cmd) = request.strip_prefix("upload_yaml ") {
             let mut parts = after_cmd.splitn(3, ' ');
@@ -401,6 +414,51 @@ impl Handler {
             .await
             .map_err(failure)?;
         send.finish().map_err(failure)?;
+        Ok(())
+    }
+
+    /// Streams raw TCP traffic between a client's local game client and the host's local MultiServer.
+    async fn handle_tunnel(
+        &self,
+        mut send: iroh::endpoint::SendStream,
+        mut recv: iroh::endpoint::RecvStream,
+        initial_bytes: Vec<u8>,
+        token: &str,
+    ) -> Result<()> {
+        let target = self.0.tunnel_target.read().unwrap().clone();
+        let Some((addr, expected_token)) = target else {
+            let _ = send.write_all(b"0").await;
+            let _ = send.finish();
+            return Ok(());
+        };
+        if let Some(expected) = &expected_token {
+            if token != expected {
+                let _ = send.write_all(b"0").await;
+                let _ = send.finish();
+                return Ok(());
+            }
+        }
+        let Ok(mut tcp) = tokio::net::TcpStream::connect(addr).await else {
+            let _ = send.write_all(b"0").await;
+            let _ = send.finish();
+            return Ok(());
+        };
+        let _ = tcp.set_nodelay(true);
+        send.write_all(b"1").await.map_err(failure)?;
+        if !initial_bytes.is_empty() {
+            tcp.write_all(&initial_bytes).await?;
+        }
+
+        let (mut tcp_r, mut tcp_w) = tcp.into_split();
+        let c2s = async move {
+            let _ = tokio::io::copy(&mut recv, &mut tcp_w).await;
+            let _ = tcp_w.shutdown().await;
+        };
+        let s2c = async move {
+            let _ = tokio::io::copy(&mut tcp_r, &mut send).await;
+            let _ = send.finish();
+        };
+        tokio::join!(c2s, s2c);
         Ok(())
     }
 }
@@ -859,6 +917,173 @@ pub fn upload_yaml(
     })
 }
 
+/// Client-side local TCP forwarder: listens on `127.0.0.1:<local_port>` (default 38281) and
+/// tunnels every incoming Archipelago game-client/tracker connection over `iroh` to the host's
+/// local `MultiServer` — zero port forwarding required!
+pub struct PeerTunnel {
+    pub local_addr: SocketAddr,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl PeerTunnel {
+    pub fn start(code: RoomCode, direct: Option<SocketAddr>, preferred_port: u16) -> Result<Self> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SocketAddr>>();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let thread = std::thread::spawn(move || -> Result<()> {
+            let rt = runtime()?;
+            rt.block_on(async move {
+                let listener = match tokio::net::TcpListener::bind(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    preferred_port,
+                )))
+                .await
+                {
+                    Ok(l) => l,
+                    Err(_) => tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                        .await
+                        .map_err(|e| {
+                            Error::new(
+                                "tunnel_bind_failed",
+                                format!("Could not open local tunnel port: {e}"),
+                            )
+                        })?,
+                };
+                let local_addr = listener.local_addr()?;
+
+                let (endpoint, initial_conn) = match connect(&code.endpoint_id, direct).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.clone()));
+                        return Err(e);
+                    }
+                };
+                let _ = ready_tx.send(Ok(local_addr));
+
+                let conn_cell = Arc::new(tokio::sync::Mutex::new(Some(initial_conn)));
+                let endpoint = Arc::new(endpoint);
+                let token = Arc::new(code.token.unwrap_or_default());
+                let endpoint_id = Arc::new(code.endpoint_id);
+
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((tcp, _peer)) = accepted else {
+                                break;
+                            };
+                            let _ = tcp.set_nodelay(true);
+                            let conn_cell = conn_cell.clone();
+                            let endpoint = endpoint.clone();
+                            let token = token.clone();
+                            let endpoint_id = endpoint_id.clone();
+
+                            tokio::spawn(async move {
+                                // Open a QUIC bi-stream on the live iroh connection, reconnecting once if dropped.
+                                let stream = {
+                                    let mut guard = conn_cell.lock().await;
+                                    let first = match guard.as_ref() {
+                                        Some(c) => c.open_bi().await.ok(),
+                                        None => None,
+                                    };
+                                    match first {
+                                        Some(pair) => Some(pair),
+                                        None => {
+                                            let id: EndpointId = match endpoint_id.parse() {
+                                                Ok(id) => id,
+                                                Err(_) => return,
+                                            };
+                                            let mut addr = EndpointAddr::new(id);
+                                            if let Some(a) = direct {
+                                                addr = addr.with_ip_addr(a);
+                                            }
+                                            if let Ok(Ok(fresh)) = tokio::time::timeout(
+                                                Duration::from_secs(15),
+                                                endpoint.connect(addr, ALPN),
+                                            )
+                                            .await
+                                            {
+                                                let opened = fresh.open_bi().await.ok();
+                                                *guard = Some(fresh);
+                                                opened
+                                            } else {
+                                                *guard = None;
+                                                None
+                                            }
+                                        }
+                                    }
+                                };
+
+                                let Some((mut send, mut recv)) = stream else {
+                                    return;
+                                };
+                                let hdr = format!("tunnel {token}\n");
+                                if send.write_all(hdr.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let mut flag = [0u8; 1];
+                                if recv.read_exact(&mut flag).await.is_err() || flag[0] != b'1' {
+                                    return;
+                                }
+
+                                let (mut tcp_r, mut tcp_w) = tcp.into_split();
+                                let c2s = async move {
+                                    let _ = tokio::io::copy(&mut tcp_r, &mut send).await;
+                                    let _ = send.finish();
+                                };
+                                let s2c = async move {
+                                    let _ = tokio::io::copy(&mut recv, &mut tcp_w).await;
+                                    let _ = tcp_w.shutdown().await;
+                                };
+                                tokio::join!(c2s, s2c);
+                            });
+                        }
+                    }
+                }
+
+                if let Some(c) = conn_cell.lock().await.take() {
+                    c.close(0u32.into(), b"done");
+                }
+                endpoint.close().await;
+                Ok(())
+            })
+        });
+
+        let local_addr = ready_rx
+            .recv()
+            .map_err(|_| Error::new("tunnel_failed", "Tunnel thread exited unexpectedly."))??;
+
+        Ok(Self {
+            local_addr,
+            stop_tx: Some(stop_tx),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn shutdown(mut self) -> Result<()> {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.thread.take() {
+            h.join()
+                .map_err(|_| Error::new("tunnel_shutdown", "Tunnel thread panicked."))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PeerTunnel {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,6 +1123,7 @@ mod tests {
             room: RoomInfo {
                 server_address: "127.0.0.1:38281".into(),
                 has_password: false,
+                tunnel_enabled: true,
                 epoch: 1,
                 seed_name: Some("SEED1".into()),
                 active_players: vec![],
@@ -990,6 +1216,31 @@ mod tests {
             token: Some("wrongtoken".into()),
         };
         assert!(upload_yaml(&bad_code, Some(direct), &client_yaml, None).is_err());
+
+        // 5. Bidirectional TCP tunnel over iroh (simulating Archipelago MultiServer!)
+        let mock_ap_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_ap_addr = mock_ap_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = mock_ap_listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let _ = stream.write_all(&buf[..n]);
+                }
+            }
+        });
+        state.set_tunnel_target(Some((mock_ap_addr, Some(token.clone()))));
+
+        let tunnel = PeerTunnel::start(code, Some(direct), 0).unwrap();
+        {
+            use std::io::{Read, Write};
+            let mut client = std::net::TcpStream::connect(tunnel.local_addr).unwrap();
+            client.write_all(b"HELLO_ARCHIPELAGO_WS").unwrap();
+            let mut got = [0u8; 20];
+            client.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"HELLO_ARCHIPELAGO_WS");
+        }
+        tunnel.shutdown().unwrap();
 
         server.shutdown().unwrap();
     }

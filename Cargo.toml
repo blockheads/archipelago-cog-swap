@@ -1,6 +1,6 @@
 [package]
 name = "archipelago-cog-swap"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Host-to-client Archipelago sync wrapper with /cog-swap mid-seed rebalancing"
 license = "GPL-3.0-or-later"
@@ -26,7 +26,7 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "t
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "fs", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "fs", "sync", "net"] }
 zstd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
