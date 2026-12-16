@@ -1,7 +1,4 @@
-//! Dead-simple desktop UI (`eframe`/`egui`) for Archipelago Cog Swap (`acs`).
-//!
-//! Designed so non-technical friends just paste a room code and click "Sync & Play" (or drag-and-drop
-//! their `.yaml`), and hosts manage their roster visually with one-click "Cog-Swap".
+//! Plain, functional desktop UI (`eframe`/`egui`) for Archipelago Cog Swap (`acs`).
 use archipelago_cog_swap::{
     ap_env::{self, ApEnv},
     config::Settings,
@@ -15,7 +12,7 @@ use archipelago_cog_swap::{
     store::Store,
     sync, Error, Result, CANCELLED,
 };
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
+use eframe::egui;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
@@ -39,8 +36,8 @@ enum UiMsg {
     Progress(String, f32),
     PackLoaded(Box<Pack>),
     TunnelReady(PeerTunnel),
-    BannerOk(String),
-    BannerErr(String),
+    Status(String),
+    Error(String),
     HostSwapDone {
         report: Box<CogSwapReport>,
         pack: Option<Box<Pack>>,
@@ -60,7 +57,7 @@ struct RunningHost {
     room_code: String,
     peer_server: PeerServer,
     supervisor: Arc<Mutex<Option<ServerSupervisor>>>,
-    server_logs: Option<Arc<Mutex<VecDeque<String>>>>,
+    server_logs: Option<LogHandle>,
     pack_name: String,
     server_address: String,
     port: u16,
@@ -73,15 +70,14 @@ struct App {
     mode: Mode,
     settings: Settings,
 
-    // Setup drawer (auto-collapsed once Archipelago folder is found!)
-    show_setup: bool,
+    // Setup
     ap_root_str: String,
     store_str: String,
     python_str: String,
     engine_str: String,
     speed_limit: f64,
 
-    // Play view
+    // Play
     room_code_input: String,
     slot_str: String,
     loaded_pack: Option<Pack>,
@@ -89,7 +85,7 @@ struct App {
     watching: bool,
     watch_stop: Arc<AtomicBool>,
 
-    // Host view
+    // Host
     session_dir_str: String,
     pack_name_str: String,
     server_addr_str: String,
@@ -103,12 +99,12 @@ struct App {
     console_input: String,
     running_host: Option<RunningHost>,
 
-    // Feedback & background state
-    busy_label: Option<String>,
+    // Runtime feedback
+    busy: Option<String>,
     progress: Option<(String, f32)>,
-    banner: Option<(bool, String)>, // (is_ok, message)
+    status: String,
+    error: Option<String>,
     copied_until: Option<(String, Instant)>,
-    show_logs: bool,
     logs: VecDeque<String>,
     tx: mpsc::Sender<UiMsg>,
     rx: mpsc::Receiver<UiMsg>,
@@ -123,10 +119,9 @@ fn prefers_x11(display: bool, wayland: bool) -> bool {
 pub fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([720.0, 680.0])
-            .with_min_inner_size([560.0, 480.0])
+            .with_inner_size([620.0, 540.0])
             .with_drag_and_drop(true)
-            .with_title(concat!("Archipelago Cog Swap v", env!("CARGO_PKG_VERSION"))),
+            .with_title(concat!("Archipelago Cog Swap ", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     };
 
@@ -145,63 +140,13 @@ pub fn run() -> Result<()> {
     eframe::run_native(
         "Archipelago Cog Swap",
         options,
-        Box::new(|cc| {
-            configure_style(&cc.egui_ctx);
-            Ok(Box::new(App::new(&cc.egui_ctx)))
-        }),
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
     )
     .map_err(|e| Error::new("gui_error", format!("Could not open window ({e}).")))
 }
 
-fn configure_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
-    visuals.panel_fill = Color32::from_rgb(20, 22, 28);
-    visuals.extreme_bg_color = Color32::from_rgb(14, 16, 21);
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    ctx.set_style(style);
-}
-
-fn card_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(Color32::from_rgb(28, 31, 40))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(48, 53, 68)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(14))
-}
-
-fn primary_btn(label: &str, fill: Color32) -> egui::Button<'_> {
-    egui::Button::new(
-        RichText::new(label)
-            .strong()
-            .size(15.0)
-            .color(Color32::WHITE),
-    )
-    .fill(fill)
-    .min_size(Vec2::new(130.0, 36.0))
-}
-
-fn badge(ui: &mut egui::Ui, text: &str, bg: Color32) {
-    egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .strong()
-                    .size(11.0)
-                    .color(Color32::WHITE),
-            );
-        });
+fn wide(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).desired_width(f32::INFINITY)
 }
 
 impl App {
@@ -223,8 +168,8 @@ impl App {
         });
 
         let ap_detected = settings.ap_root.clone().or_else(ap_env::auto_detect);
-        let show_setup = ap_detected.is_none();
         let ap_root_str = ap_detected
+            .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let store_str = settings
@@ -244,13 +189,23 @@ impl App {
             .and_then(|p| Store::open(&p).ok())
             .and_then(|s| s.pack().ok().flatten());
 
+        let initial_status = match ap_detected.as_ref().map(|r| Target::new(r.clone()).state()) {
+            Some(DeployState::Loaded {
+                pack_name, epoch, ..
+            }) => format!("Synced: {pack_name} (epoch {epoch})."),
+            Some(DeployState::Interrupted) => {
+                "Previous sync was interrupted; click Sync or Restore.".into()
+            }
+            Some(DeployState::Clean) => "Not synced.".into(),
+            None => "Set your Archipelago folder under Setup.".into(),
+        };
+
         let default_session = std::env::current_dir()
             .map(|d| d.join("acs_session"))
             .unwrap_or_else(|_| PathBuf::from("acs_session"));
 
         let mut app = Self {
             mode: Mode::Play,
-            show_setup,
             room_code_input: settings.last_code.clone().unwrap_or_default(),
             slot_str: settings.slot_name.clone().unwrap_or_default(),
             python_str: settings
@@ -279,11 +234,11 @@ impl App {
             host_pack: None,
             console_input: String::new(),
             running_host: None,
-            busy_label: None,
+            busy: None,
             progress: None,
-            banner: None,
+            status: initial_status,
+            error: None,
             copied_until: None,
-            show_logs: false,
             logs: VecDeque::with_capacity(200),
             tx,
             rx,
@@ -293,7 +248,7 @@ impl App {
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {
-        if self.logs.len() >= 250 {
+        if self.logs.len() >= 200 {
             self.logs.pop_front();
         }
         self.logs.push_back(msg.into());
@@ -301,22 +256,23 @@ impl App {
 
     fn set_ok(&mut self, msg: impl Into<String>) {
         let s = msg.into();
-        self.push_log(&s);
-        self.banner = Some((true, s));
+        self.error = None;
+        self.status = s.clone();
+        self.push_log(s);
     }
 
     fn set_err(&mut self, msg: impl Into<String>) {
         let s = msg.into();
-        self.push_log(format!("ERROR: {s}"));
-        self.banner = Some((false, s));
+        self.error = Some(s.clone());
+        self.push_log(format!("error: {s}"));
     }
 
-    fn copy_with_feedback(&mut self, ctx: &egui::Context, key: &str, text: &str) {
+    fn copy_text(&mut self, ctx: &egui::Context, key: &str, text: &str) {
         ctx.copy_text(text.to_owned());
         self.copied_until = Some((key.to_owned(), Instant::now() + Duration::from_secs(2)));
     }
 
-    fn is_copied(&self, key: &str) -> bool {
+    fn copied(&self, key: &str) -> bool {
         self.copied_until
             .as_ref()
             .is_some_and(|(k, until)| k == key && Instant::now() < *until)
@@ -329,15 +285,12 @@ impl App {
                 UiMsg::Progress(t, f) => self.progress = Some((t, f)),
                 UiMsg::PackLoaded(p) => self.loaded_pack = Some(*p),
                 UiMsg::TunnelReady(t) => {
-                    self.push_log(format!(
-                        "Direct iroh tunnel active on localhost:{} (no port forwarding needed!)",
-                        t.local_addr.port()
-                    ));
+                    self.push_log(format!("Tunnel open on localhost:{}", t.local_addr.port()));
                     self.tunnel = Some(t);
                 }
-                UiMsg::BannerOk(m) => self.set_ok(m),
-                UiMsg::BannerErr(e) => {
-                    self.busy_label = None;
+                UiMsg::Status(m) => self.set_ok(m),
+                UiMsg::Error(e) => {
+                    self.busy = None;
                     self.progress = None;
                     self.set_err(e);
                 }
@@ -346,7 +299,7 @@ impl App {
                     pack,
                     restarted_logs,
                 } => {
-                    self.busy_label = None;
+                    self.busy = None;
                     self.progress = None;
                     if let Some(p) = pack {
                         self.host_pack = Some(*p);
@@ -354,23 +307,22 @@ impl App {
                     if let (Some(logs), Some(rh)) = (restarted_logs, self.running_host.as_mut()) {
                         rh.server_logs = Some(logs);
                     }
-                    let summary = format!(
-                        "{} (Epoch {}): {} continuing, {} joined, {} swapped, {} left.",
+                    for w in &report.warnings {
+                        self.push_log(format!("warning: {w}"));
+                    }
+                    self.set_ok(format!(
+                        "{} (epoch {}): {} continuing, {} joined, {} swapped, {} left.",
                         if report.dry_run {
-                            "Preview OK"
+                            "Dry-run ok"
                         } else {
-                            "Cog-Swap Live!"
+                            "Cog-Swap done"
                         },
                         report.epoch,
                         report.continuing.len(),
                         report.joining.len(),
                         report.swapped.len(),
                         report.departing.len(),
-                    );
-                    for w in report.warnings {
-                        self.push_log(format!("WARNING: {w}"));
-                    }
-                    self.set_ok(summary);
+                    ));
                     self.refresh_host_roster();
                 }
                 UiMsg::HostGenerateDone {
@@ -378,7 +330,7 @@ impl App {
                     pack,
                     restarted_logs,
                 } => {
-                    self.busy_label = None;
+                    self.busy = None;
                     self.progress = None;
                     if let Some(p) = pack {
                         self.host_pack = Some(*p);
@@ -391,14 +343,14 @@ impl App {
                 }
                 UiMsg::RosterChanged => self.refresh_host_roster(),
                 UiMsg::Done => {
-                    self.busy_label = None;
+                    self.busy = None;
                     self.progress = None;
                 }
             }
         }
     }
 
-    fn save_settings_quiet(&mut self) {
+    fn save_settings(&mut self) {
         self.settings.ap_root =
             (!self.ap_root_str.trim().is_empty()).then(|| PathBuf::from(self.ap_root_str.trim()));
         self.settings.store =
@@ -419,7 +371,7 @@ impl App {
             ap_env::auto_detect().ok_or_else(|| {
                 Error::new(
                     "setup_required",
-                    "Pick your Archipelago folder first (click Setup at the top right).",
+                    "Set your Archipelago folder under Setup first.",
                 )
             })?
         } else {
@@ -464,7 +416,7 @@ impl App {
     // ---------------- Player Actions ----------------
 
     fn sync_and_play(&mut self, ctx: &egui::Context) {
-        self.save_settings_quiet();
+        self.save_settings();
         let code_str = self.room_code_input.trim().to_owned();
         let code = match RoomCode::parse(&code_str) {
             Ok(c) => c,
@@ -476,7 +428,6 @@ impl App {
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
             Err(e) => {
-                self.show_setup = true;
                 self.set_err(e.message);
                 return;
             }
@@ -493,7 +444,6 @@ impl App {
         let _ = self.settings.save();
         let slot = (!self.slot_str.trim().is_empty()).then(|| self.slot_str.trim().to_owned());
 
-        // Stop any previous watcher & tunnel before starting a fresh sync + auto-watch + auto-tunnel.
         self.watch_stop.store(true, Ordering::Relaxed);
         self.tunnel = None;
         let new_watch_stop = Arc::new(AtomicBool::new(false));
@@ -501,8 +451,9 @@ impl App {
         self.watching = true;
 
         CANCELLED.store(false, Ordering::Relaxed);
-        self.busy_label = Some("Syncing files & opening tunnel to host...".into());
-        self.banner = None;
+        self.busy = Some("Syncing...".into());
+        self.error = None;
+        self.logs.clear();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
 
@@ -522,16 +473,15 @@ impl App {
                     }
                 }
                 Ok(format!(
-                    "Ready! Synced '{}' (Epoch {}) — connect to {connect_str}",
+                    "Synced '{}' (epoch {}). Connect to {connect_str}.",
                     sum.pack_name, sum.epoch
                 ))
             })();
             match res {
                 Ok(msg) => {
-                    let _ = tx.send(UiMsg::BannerOk(msg));
+                    let _ = tx.send(UiMsg::Status(msg));
                     let _ = tx.send(UiMsg::Done);
                     repaint.request_repaint();
-                    // Automatically keep watching in the background for /cog-swap updates!
                     if let Ok(store) = Store::open(&store_path) {
                         let _ = sync::watch(
                             &code,
@@ -545,7 +495,7 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::BannerErr(e.message));
+                    let _ = tx.send(UiMsg::Error(e.message));
                     repaint.request_repaint();
                 }
             }
@@ -556,7 +506,7 @@ impl App {
         let code = match RoomCode::parse(self.room_code_input.trim()) {
             Ok(c) => c,
             Err(_) => {
-                self.set_err("Paste the host's Room Code first so I know where to send your YAML.");
+                self.set_err("Paste the host's room code first.");
                 return;
             }
         };
@@ -564,19 +514,18 @@ impl App {
             self.set_err(format!("File not found: {}", path.display()));
             return;
         }
-        self.busy_label = Some("Sending your YAML to host...".into());
+        self.busy = Some("Sending YAML...".into());
+        self.error = None;
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             match peer::upload_yaml(&code, None, &path, None) {
                 Ok(name) => {
-                    let _ = tx.send(UiMsg::BannerOk(format!(
-                        "Sent {name} to host! Tell your host to click Cog-Swap."
-                    )));
+                    let _ = tx.send(UiMsg::Status(format!("Sent {name} to host.")));
                     let _ = tx.send(UiMsg::Done);
                 }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::BannerErr(e.message));
+                    let _ = tx.send(UiMsg::Error(e.message));
                 }
             }
             repaint.request_repaint();
@@ -596,7 +545,7 @@ impl App {
         };
         match Target::new(ap_env.root).disable() {
             Ok(r) => self.set_ok(format!(
-                "Restored your original Archipelago ({} synced files removed, {} original files put back).",
+                "Restored: removed {} synced files, restored {} original files.",
                 r.removed, r.restored
             )),
             Err(e) => self.set_err(e.message),
@@ -606,11 +555,10 @@ impl App {
     // ---------------- Host Actions ----------------
 
     fn start_host(&mut self, ctx: &egui::Context) {
-        self.save_settings_quiet();
+        self.save_settings();
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
             Err(e) => {
-                self.show_setup = true;
                 self.set_err(e.message);
                 return;
             }
@@ -626,8 +574,8 @@ impl App {
         let port = self.server_port_str.trim().parse::<u16>().unwrap_or(38281);
         let password =
             (!self.server_pw_str.trim().is_empty()).then(|| self.server_pw_str.trim().to_owned());
-
         let tunnel_enabled = !self.no_server && self.use_tunnel;
+
         let published = match session.build_published(
             &ap_env,
             engine.as_ref(),
@@ -664,9 +612,7 @@ impl App {
             players_dir: session.players_dir(),
             token: Some(token.clone()),
             on_received: Some(Arc::new(move |fname, _| {
-                let _ = tx.send(UiMsg::BannerOk(format!(
-                    "Friend submitted {fname} — ready to Cog-Swap!"
-                )));
+                let _ = tx.send(UiMsg::Status(format!("Received {fname} from friend.")));
                 let _ = tx.send(UiMsg::RosterChanged);
                 repaint.request_repaint();
             })),
@@ -708,7 +654,7 @@ impl App {
                     None,
                 );
                 if let Err(e) = sup.start() {
-                    self.push_log(format!("MultiServer note: {e}"));
+                    self.push_log(format!("MultiServer did not start: {e}"));
                 } else {
                     server_logs = Some(sup.logs_handle());
                     supervisor_opt = Some(sup);
@@ -731,7 +677,7 @@ impl App {
             tunnel_enabled,
         });
         self.refresh_host_roster();
-        self.set_ok("Host is live! Copy the Room Code and send it to your friends.");
+        self.set_ok("Hosting started.");
     }
 
     fn stop_host(&mut self) {
@@ -742,7 +688,7 @@ impl App {
                 }
             }
             let _ = rh.peer_server.shutdown();
-            self.set_ok("Stopped hosting (progress saved).");
+            self.set_ok("Stopped hosting.");
         }
     }
 
@@ -763,7 +709,7 @@ impl App {
         }
         if !added.is_empty() {
             self.refresh_host_roster();
-            self.set_ok(format!("Added {} to roster!", added.join(", ")));
+            self.set_ok(format!("Added: {}", added.join(", ")));
         }
     }
 
@@ -771,7 +717,6 @@ impl App {
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
             Err(e) => {
-                self.show_setup = true;
                 self.set_err(e.message);
                 return;
             }
@@ -779,7 +724,6 @@ impl App {
         let engine = match self.resolved_engine(&ap_env) {
             Ok(e) => e,
             Err(e) => {
-                self.show_setup = true;
                 self.set_err(e.message);
                 return;
             }
@@ -805,7 +749,8 @@ impl App {
             )
         });
 
-        self.busy_label = Some("Generating Archipelago multiworld...".into());
+        self.busy = Some("Generating world...".into());
+        self.error = None;
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
@@ -856,10 +801,7 @@ impl App {
                     }
                 }
                 Ok((
-                    format!(
-                        "World generated with {} players! Ready to play.",
-                        gen.players.len()
-                    ),
+                    format!("Generated world ({} players).", gen.players.len()),
                     pack_out,
                     logs_out,
                 ))
@@ -873,7 +815,7 @@ impl App {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::BannerErr(e.message));
+                    let _ = tx.send(UiMsg::Error(e.message));
                 }
             }
             repaint.request_repaint();
@@ -884,7 +826,6 @@ impl App {
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
             Err(e) => {
-                self.show_setup = true;
                 self.set_err(e.message);
                 return;
             }
@@ -892,7 +833,6 @@ impl App {
         let engine = match self.resolved_engine(&ap_env) {
             Ok(e) => e,
             Err(e) => {
-                self.show_setup = true;
                 self.set_err(e.message);
                 return;
             }
@@ -918,11 +858,12 @@ impl App {
             )
         });
 
-        self.busy_label = Some(if dry_run {
-            "Previewing Cog-Swap rebalance...".into()
+        self.busy = Some(if dry_run {
+            "Running dry-run...".into()
         } else {
-            "Saving server & running Cog-Swap rebalance...".into()
+            "Running Cog-Swap...".into()
         });
+        self.error = None;
 
         let tx = self.tx.clone();
         let repaint = ctx.clone();
@@ -986,7 +927,6 @@ impl App {
                         Ok((Box::new(report), pack_out, logs_out))
                     }
                     Err(e) => {
-                        // Rollback safety: restart previous MultiServer untouched if cog-swap errored.
                         if !dry_run {
                             if let Some((_, sup_arc, ..)) = &host_ctx {
                                 if let Ok(mut guard) = sup_arc.lock() {
@@ -1010,7 +950,7 @@ impl App {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::BannerErr(e.message));
+                    let _ = tx.send(UiMsg::Error(e.message));
                 }
             }
             repaint.request_repaint();
@@ -1037,7 +977,7 @@ impl App {
             })
             .collect();
         if yamls.is_empty() {
-            self.set_err("Drop a .yaml file (Archipelago player config).");
+            self.set_err("Only .yaml files can be dropped here.");
             return;
         }
         match self.mode {
@@ -1046,9 +986,7 @@ impl App {
                     self.upload_yaml_file(ctx, first);
                 }
             }
-            Mode::Host => {
-                self.add_host_yamls(yamls);
-            }
+            Mode::Host => self.add_host_yamls(yamls),
         }
     }
 }
@@ -1058,7 +996,7 @@ impl eframe::App for App {
         self.drain_messages();
         self.handle_dropped_files(ctx);
 
-        if self.busy_label.is_some()
+        if self.busy.is_some()
             || self.watching
             || self.running_host.is_some()
             || self.copied_until.is_some()
@@ -1066,662 +1004,322 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
-        // Top Navigation Bar
-        egui::TopBottomPanel::top("header")
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(15, 17, 23))
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Archipelago Cog Swap")
-                            .strong()
-                            .size(18.0)
-                            .color(Color32::WHITE),
-                    );
-                    ui.add_space(12.0);
-
-                    let play_active = self.mode == Mode::Play;
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Play").strong().size(14.0))
-                                .fill(if play_active {
-                                    Color32::from_rgb(46, 125, 86)
-                                } else {
-                                    Color32::from_rgb(35, 39, 50)
-                                })
-                                .min_size(Vec2::new(78.0, 30.0)),
-                        )
-                        .clicked()
-                    {
-                        self.mode = Mode::Play;
-                    }
-                    let host_active = self.mode == Mode::Host;
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Host").strong().size(14.0))
-                                .fill(if host_active {
-                                    Color32::from_rgb(56, 102, 196)
-                                } else {
-                                    Color32::from_rgb(35, 39, 50)
-                                })
-                                .min_size(Vec2::new(78.0, 30.0)),
-                        )
-                        .clicked()
-                    {
-                        self.mode = Mode::Host;
-                        self.refresh_host_roster();
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ap_ok = !self.ap_root_str.trim().is_empty();
-                        let setup_lbl = if ap_ok {
-                            "Setup ✓"
-                        } else {
-                            "Setup (Required!)"
-                        };
-                        let setup_btn = egui::Button::new(RichText::new(setup_lbl).size(13.0))
-                            .fill(if !ap_ok {
-                                Color32::from_rgb(180, 110, 20)
-                            } else if self.show_setup {
-                                Color32::from_rgb(55, 62, 78)
-                            } else {
-                                Color32::from_rgb(32, 36, 46)
-                            });
-                        if ui.add(setup_btn).clicked() {
-                            self.show_setup = !self.show_setup;
-                        }
-                    });
-                });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Simple header row
+            ui.horizontal(|ui| {
+                ui.heading("Archipelago Cog Swap");
+                ui.weak(concat!("v", env!("CARGO_PKG_VERSION")));
+                ui.separator();
+                ui.selectable_value(&mut self.mode, Mode::Play, "Play");
+                if ui
+                    .selectable_value(&mut self.mode, Mode::Host, "Host")
+                    .clicked()
+                {
+                    self.refresh_host_roster();
+                }
             });
 
-        // Main Scrollable Content
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(20, 22, 28))
-                    .inner_margin(egui::Margin::same(16)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Optional Setup Drawer (auto-hidden when Archipelago is found)
-                    if self.show_setup {
-                        self.ui_setup_drawer(ui);
-                        ui.add_space(10.0);
-                    }
+            ui.add_space(4.0);
 
-                    // Active Banner (Success / Error)
-                    if let Some((is_ok, msg)) = self.banner.clone() {
-                        let (bg, border) = if is_ok {
-                            (
-                                Color32::from_rgb(24, 58, 42),
-                                Color32::from_rgb(46, 145, 95),
-                            )
-                        } else {
-                            (
-                                Color32::from_rgb(72, 28, 32),
-                                Color32::from_rgb(195, 68, 76),
-                            )
-                        };
-                        egui::Frame::NONE
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0_f32, border))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&msg).color(Color32::WHITE));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("✕").clicked() {
-                                                self.banner = None;
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                        ui.add_space(10.0);
-                    }
-
-                    // Busy Spinner / Progress Bar
-                    if let Some(label) = &self.busy_label {
-                        card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new(label).strong());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Cancel").clicked() {
-                                            CANCELLED.store(true, Ordering::Relaxed);
-                                        }
-                                    },
-                                );
-                            });
-                            if let Some((p_text, frac)) = &self.progress {
-                                ui.add(egui::ProgressBar::new(*frac).text(p_text.clone()));
-                            }
-                        });
-                        ui.add_space(10.0);
-                    }
-
-                    match self.mode {
-                        Mode::Play => self.ui_play(ctx, ui),
-                        Mode::Host => self.ui_host(ctx, ui),
-                    }
-
-                    ui.add_space(10.0);
-                    // Collapsible Activity Log (stayed out of the way unless expanded)
-                    egui::CollapsingHeader::new(format!("Activity Log ({})", self.logs.len()))
-                        .default_open(self.show_logs)
+            // Collapsible Setup (auto-open only if Archipelago folder isn't set)
+            let set_up = !self.ap_root_str.trim().is_empty();
+            egui::CollapsingHeader::new("Setup")
+                .default_open(!set_up)
+                .show(ui, |ui| {
+                    egui::Grid::new("setup_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
                         .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("activity_log")
-                                .max_height(130.0)
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    for line in &self.logs {
-                                        ui.monospace(line);
+                            ui.label("Archipelago folder");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ap_root_str)
+                                        .desired_width(ui.available_width() - 150.0)
+                                        .hint_text("folder containing custom_worlds"),
+                                );
+                                if ui.button("Browse").clicked() {
+                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                        self.ap_root_str = dir.to_string_lossy().into_owned();
+                                        self.save_settings();
                                     }
+                                }
+                                if ui.button("Auto").clicked() {
+                                    if let Some(p) = ap_env::auto_detect() {
+                                        self.ap_root_str = p.to_string_lossy().into_owned();
+                                        self.save_settings();
+                                    } else {
+                                        self.set_err("Could not find Archipelago folder.");
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    egui::CollapsingHeader::new("Advanced")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("adv_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("Cache folder");
+                                    ui.add(wide(&mut self.store_str));
+                                    ui.end_row();
+                                    ui.label("Python (host)");
+                                    ui.add(wide(&mut self.python_str).hint_text("auto-detected"));
+                                    ui.end_row();
+                                    ui.label("Engine folder (host)");
+                                    ui.add(wide(&mut self.engine_str));
+                                    ui.end_row();
+                                    ui.label("Speed limit");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.speed_limit)
+                                            .range(0.0..=1000.0)
+                                            .speed(0.5)
+                                            .suffix(" MB/s"),
+                                    );
+                                    ui.end_row();
                                 });
                         });
-                });
-            });
 
-        // Full-window Drag-and-Drop Overlay
-        if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
-            let text = match self.mode {
-                Mode::Play => "Drop your .yaml file to send it straight to the host",
-                Mode::Host => "Drop .yaml file(s) to add player(s) to the roster",
-            };
-            let screen = ctx.content_rect();
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("drop_overlay"),
-            ));
-            painter.rect_filled(
-                screen,
-                0.0,
-                Color32::from_rgba_unmultiplied(15, 25, 45, 210),
-            );
-            painter.text(
-                screen.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(22.0),
-                Color32::WHITE,
-            );
-        }
+                    if ui.button("Save").clicked() {
+                        self.save_settings();
+                        self.set_ok("Saved setup.");
+                    }
+                });
+
+            ui.separator();
+
+            match self.mode {
+                Mode::Play => self.ui_play(ctx, ui),
+                Mode::Host => self.ui_host(ctx, ui),
+            }
+
+            if let Some(text) = &self.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(text);
+                    if ui.button("Cancel").clicked() {
+                        CANCELLED.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            if let Some((text, frac)) = &self.progress {
+                ui.add(egui::ProgressBar::new(*frac).text(text));
+            }
+
+            ui.add_space(4.0);
+            ui.label(&self.status);
+            if let Some(err) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            }
+            ui.separator();
+
+            // Plain log at the bottom (just like SkyrimModSync)
+            egui::ScrollArea::vertical()
+                .id_salt("main_log")
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for line in &self.logs {
+                        ui.monospace(line);
+                    }
+                });
+        });
     }
 }
 
 impl App {
-    fn ui_setup_drawer(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Archipelago Folder Setup").strong().size(15.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Hide").clicked() {
-                        self.show_setup = false;
-                    }
-                });
-            });
-            ui.label(
-                RichText::new(
-                    "Point this at your Archipelago or MultiworldGG install folder (the one with custom_worlds/).",
-                )
-                .weak()
-                .size(12.5),
-            );
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.ap_root_str)
-                        .desired_width(ui.available_width() - 180.0)
-                        .hint_text("/path/to/Archipelago"),
-                );
-                if ui.button("Browse...").clicked() {
-                    if let Some(folder) = rfd::FileDialog::new()
-                        .set_title("Choose Archipelago / MultiworldGG Folder")
-                        .pick_folder()
-                    {
-                        self.ap_root_str = folder.to_string_lossy().into_owned();
-                        self.save_settings_quiet();
-                    }
-                }
-                if ui.button("Auto-Detect").clicked() {
-                    if let Some(p) = ap_env::auto_detect() {
-                        self.ap_root_str = p.to_string_lossy().into_owned();
-                        self.save_settings_quiet();
-                        self.set_ok(format!("Found Archipelago at {}", p.display()));
-                    } else {
-                        self.set_err("Could not auto-detect Archipelago — click Browse to pick it.");
-                    }
-                }
+    fn ui_play(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let idle = self.busy.is_none();
+
+        egui::Grid::new("play_inputs")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Room code");
+                ui.add(wide(&mut self.room_code_input).hint_text("paste the host's room code"));
+                ui.end_row();
+                ui.label("Slot name");
+                ui.add(wide(&mut self.slot_str).hint_text("optional"));
+                ui.end_row();
             });
 
-            egui::CollapsingHeader::new("Advanced (Host Python / Cache / Speed Limit)")
-                .default_open(false)
-                .show(ui, |ui| {
-                    egui::Grid::new("adv_setup")
-                        .num_columns(2)
-                        .spacing([10.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Cache Store:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.store_str)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.end_row();
-                            ui.label("Python (Host only):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.python_str)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("auto-detected from Archipelago venv"),
-                            );
-                            ui.end_row();
-                            ui.label("Engine Dir (Host only):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.engine_str)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.end_row();
-                            ui.label("Speed Limit:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.speed_limit)
-                                    .range(0.0..=1000.0)
-                                    .speed(0.5)
-                                    .suffix(" MB/s (0 = unlimited)"),
-                            );
-                            ui.end_row();
-                        });
-                });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let has_code = !self.room_code_input.trim().is_empty();
+            if ui
+                .add_enabled(idle && has_code, egui::Button::new("Sync"))
+                .clicked()
+            {
+                self.sync_and_play(ctx);
+            }
 
-            if ui.button("Save Setup").clicked() {
-                self.save_settings_quiet();
-                self.show_setup = false;
-                self.set_ok("Settings saved.");
+            let is_loaded = self
+                .resolved_ap_env()
+                .ok()
+                .is_some_and(|e| Target::new(e.root).state() != DeployState::Clean);
+            if ui
+                .add_enabled(idle && is_loaded, egui::Button::new("Restore"))
+                .clicked()
+            {
+                self.disable_pack();
+            }
+
+            if ui
+                .add_enabled(idle && has_code, egui::Button::new("Send .yaml..."))
+                .on_hover_text("Pick a .yaml file (or drag & drop one onto this window).")
+                .clicked()
+            {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("YAML", &["yaml", "yml"])
+                    .pick_file()
+                {
+                    self.upload_yaml_file(ctx, file);
+                }
+            }
+
+            if self.watching {
+                ui.weak("auto-sync on");
             }
         });
-    }
 
-    fn ui_play(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let idle = self.busy_label.is_none();
-
-        // Card 1: Join a Host
-        card_frame().show(ui, |ui| {
-            ui.label(RichText::new("1. Join Your Host").strong().size(16.0));
-            ui.label(
-                RichText::new(
-                    "Paste the Room Code your host sent you and hit Sync & Play. Everything updates automatically when the host runs Cog-Swap.",
-                )
-                .weak()
-                .size(12.5),
-            );
-            ui.add_space(4.0);
-
-            ui.horizontal(|ui| {
-                ui.label("Room Code:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.room_code_input)
-                        .desired_width(ui.available_width() - 10.0)
-                        .hint_text("paste room code here..."),
-                );
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Your Slot Name (optional):");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.slot_str)
-                        .desired_width(220.0)
-                        .hint_text("e.g. Alice (for your patch file)"),
-                );
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let has_code = !self.room_code_input.trim().is_empty();
-                if ui
-                    .add_enabled(
-                        idle && has_code,
-                        primary_btn("Sync & Play", Color32::from_rgb(40, 140, 88)),
-                    )
-                    .clicked()
-                {
-                    self.sync_and_play(ctx);
-                }
-
-                let is_loaded = self
-                    .resolved_ap_env()
-                    .ok()
-                    .is_some_and(|e| Target::new(e.root).state() != DeployState::Clean);
-
-                if is_loaded
-                    && ui
-                        .add_enabled(
-                            idle,
-                            egui::Button::new("Restore My Archipelago")
-                                .min_size(Vec2::new(0.0, 36.0)),
-                        )
-                        .on_hover_text(
-                            "Turns off synced .apworlds and restores your original Archipelago folder.",
-                        )
-                        .clicked()
-                {
-                    self.disable_pack();
-                }
-
-                if self.watching {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        badge(ui, "AUTO-SYNC ON", Color32::from_rgb(40, 130, 85));
-                    });
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-
-        // Card 2: Ready to Play (shown once synced!)
         if let Some(pack) = self.loaded_pack.clone() {
-            card_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("2. Ready to Play — {}", pack.name))
-                            .strong()
-                            .size(16.0),
-                    );
-                    badge(
-                        ui,
-                        &format!("EPOCH {}", pack.room.epoch),
-                        Color32::from_rgb(56, 102, 196),
-                    );
-                });
-                ui.add_space(4.0);
-
-                // Prominent Server Address + 1-click Copy + Launch Archipelago!
-                let effective_addr = match &self.tunnel {
-                    Some(t) => format!("localhost:{}", t.local_addr.port()),
-                    None => pack.room.server_address.clone(),
+            ui.add_space(6.0);
+            let addr = match &self.tunnel {
+                Some(t) => format!("localhost:{}", t.local_addr.port()),
+                None => pack.room.server_address.clone(),
+            };
+            ui.horizontal(|ui| {
+                ui.label("Server:");
+                ui.monospace(&addr);
+                if self.tunnel.is_some() {
+                    ui.weak("(tunneled)");
+                }
+                let copy_lbl = if self.copied("addr") {
+                    "Copied"
+                } else {
+                    "Copy"
                 };
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(20, 23, 30))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Connect to:").weak());
-                            ui.label(
-                                RichText::new(&effective_addr)
-                                    .strong()
-                                    .monospace()
-                                    .size(15.0)
-                                    .color(Color32::from_rgb(130, 220, 170)),
-                            );
-                            if self.tunnel.is_some() {
-                                badge(ui, "TUNNELED ✓", Color32::from_rgb(40, 140, 88));
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Launch Archipelago").clicked() {
-                                        match self
-                                            .resolved_ap_env()
-                                            .and_then(|e| e.launch_launcher())
-                                        {
-                                            Ok(()) => self.set_ok("Launched Archipelago!"),
-                                            Err(e) => self.set_err(e.message),
-                                        }
-                                    }
-                                    let copy_lbl = if self.is_copied("server_addr") {
-                                        "Copied ✓"
-                                    } else {
-                                        "Copy Address"
-                                    };
-                                    if ui.button(copy_lbl).clicked() {
-                                        self.copy_with_feedback(
-                                            ctx,
-                                            "server_addr",
-                                            &effective_addr,
-                                        );
-                                    }
-                                    if ui.button("Open Patches").clicked() {
-                                        if let Ok(e) = self.resolved_ap_env() {
-                                            let _ = ap_env::open_folder(&e.patches);
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                    });
-
-                if !pack.room.active_players.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "Players in this Multiworld (click your name to select your slot):",
-                        )
-                        .weak()
-                        .size(12.0),
-                    );
-                    for p in &pack.room.active_players {
-                        ui.horizontal(|ui| {
-                            let selected = fold(&self.slot_str) == fold(&p.name);
-                            if ui
-                                .selectable_label(selected, RichText::new(&p.name).strong())
-                                .clicked()
-                            {
-                                self.slot_str = p.name.clone();
-                                self.save_settings_quiet();
-                            }
-                            ui.weak("—");
-                            ui.label(&p.game);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let frac = if p.checks_total == 0 {
-                                        0.0
-                                    } else {
-                                        p.checks_done as f32 / p.checks_total as f32
-                                    };
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .desired_width(140.0)
-                                            .text(format!("{}/{}", p.checks_done, p.checks_total)),
-                                    );
-                                },
-                            );
-                        });
+                if ui.button(copy_lbl).clicked() {
+                    self.copy_text(ctx, "addr", &addr);
+                }
+                if ui.button("Launch Archipelago").clicked() {
+                    match self.resolved_ap_env().and_then(|e| e.launch_launcher()) {
+                        Ok(()) => self.set_ok("Launched Archipelago."),
+                        Err(e) => self.set_err(e.message),
+                    }
+                }
+                if ui.button("Patches").clicked() {
+                    if let Ok(e) = self.resolved_ap_env() {
+                        let _ = ap_env::open_folder(&e.patches);
                     }
                 }
             });
-            ui.add_space(10.0);
-        }
 
-        // Card 3: Send / Swap YAML (Drop Zone + Native File Picker)
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Joining Late or Switching Games?")
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Drag & drop your .yaml file anywhere onto this window, or click Pick .yaml File to send it straight to the host.",
-                        )
-                        .weak()
-                        .size(12.5),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            idle && !self.room_code_input.trim().is_empty(),
-                            egui::Button::new(RichText::new("Pick .yaml File...").strong())
-                                .min_size(Vec2::new(140.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .set_title("Choose Your Archipelago Player YAML")
-                            .add_filter("Archipelago YAML", &["yaml", "yml"])
-                            .pick_file()
-                        {
-                            self.upload_yaml_file(ctx, file);
+            if !pack.room.active_players.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!("Players (epoch {}):", pack.room.epoch));
+                    for p in &pack.room.active_players {
+                        let selected = fold(&self.slot_str) == fold(&p.name);
+                        let lbl = format!(
+                            "{} ({} {}/{})",
+                            p.name, p.game, p.checks_done, p.checks_total
+                        );
+                        if ui.selectable_label(selected, lbl).clicked() {
+                            self.slot_str = p.name.clone();
+                            self.save_settings();
                         }
                     }
                 });
-            });
-        });
+            }
+        }
     }
 
     fn ui_host(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let idle = self.busy_label.is_none();
-        let is_hosting = self.running_host.is_some();
+        let idle = self.busy.is_none();
+        let live_code = self.running_host.as_ref().map(|rh| rh.room_code.clone());
 
-        // Card 1: Start / Live Room Code Banner
-        card_frame().show(ui, |ui| {
-            let live_info = self
-                .running_host
-                .as_ref()
-                .map(|rh| (rh.room_code.clone(), rh.pack_name.clone()));
-            if let Some((code, live_name)) = live_info {
-                let mut stop_clicked = false;
-                ui.horizontal(|ui| {
-                    badge(ui, "HOST LIVE", Color32::from_rgb(40, 145, 88));
-                    ui.label(RichText::new(&live_name).strong().size(16.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new("Stop Hosting")
-                                    .fill(Color32::from_rgb(130, 46, 52)),
-                            )
-                            .clicked()
-                        {
-                            stop_clicked = true;
-                        }
-                    });
-                });
-                if stop_clicked {
-                    self.stop_host();
-                    return;
+        if let Some(code) = live_code {
+            let mut stop = false;
+            ui.horizontal(|ui| {
+                if ui.button("Stop hosting").clicked() {
+                    stop = true;
                 }
-                ui.add_space(6.0);
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(20, 23, 30))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Room Code:").weak());
-                            ui.label(
-                                RichText::new(&code)
-                                    .monospace()
-                                    .size(12.5)
-                                    .color(Color32::from_rgb(130, 195, 255)),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let lbl = if self.is_copied("room_code") {
-                                        "Copied ✓"
-                                    } else {
-                                        "Copy Code for Friends"
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(RichText::new(lbl).strong())
-                                                .fill(Color32::from_rgb(56, 102, 196)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.copy_with_feedback(ctx, "room_code", &code);
-                                    }
-                                },
-                            );
-                        });
-                    });
-            } else {
-                ui.label(RichText::new("1. Start Your Host Room").strong().size(16.0));
-                ui.label(
-                    RichText::new(
-                        "Zero port-forwarding: friends paste one Room Code to auto-sync .apworlds and connect straight to your MultiServer over iroh.",
-                    )
-                    .weak()
-                    .size(12.5),
+                let lbl = if self.copied("code") {
+                    "Copied"
+                } else {
+                    "Copy room code"
+                };
+                if ui.button(lbl).clicked() {
+                    self.copy_text(ctx, "code", &code);
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut code.clone())
+                        .desired_width(f32::INFINITY)
+                        .interactive(false),
                 );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Room Name:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.pack_name_str).desired_width(260.0),
-                    );
-                    ui.checkbox(&mut self.use_tunnel, "Auto-tunnel (no port forwarding)");
-                });
-                egui::CollapsingHeader::new("Advanced (Session Folder, Direct IP, Port & Password)")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        egui::Grid::new("host_adv")
-                            .num_columns(2)
-                            .spacing([10.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.label("Direct Address (if tunnel off):");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.server_addr_str)
-                                        .desired_width(280.0)
-                                        .hint_text("your-ip-or-domain:38281"),
-                                );
-                                ui.end_row();
-                                ui.label("Session Folder:");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.session_dir_str)
-                                            .desired_width(300.0),
-                                    );
-                                    if ui.button("Browse...").clicked() {
-                                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                                            self.session_dir_str =
-                                                d.to_string_lossy().into_owned();
-                                            self.refresh_host_roster();
-                                        }
-                                    }
-                                });
-                                ui.end_row();
-                                ui.label("Port / Password:");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.server_port_str)
-                                            .desired_width(70.0),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.server_pw_str)
-                                            .desired_width(150.0)
-                                            .hint_text("optional password"),
-                                    );
-                                    ui.checkbox(&mut self.no_server, "Sync only (no MultiServer)");
-                                });
-                                ui.end_row();
-                            });
-                    });
-                ui.add_space(6.0);
+            });
+            if stop {
+                self.stop_host();
+                return;
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Room name");
+                ui.add(egui::TextEdit::singleline(&mut self.pack_name_str).desired_width(180.0));
+                ui.checkbox(&mut self.use_tunnel, "Tunnel");
                 if ui
-                    .add_enabled(
-                        idle,
-                        primary_btn("Start Hosting", Color32::from_rgb(40, 140, 88)),
-                    )
+                    .add_enabled(idle, egui::Button::new("Start hosting"))
                     .clicked()
                 {
                     self.start_host(ctx);
                 }
-            }
-        });
+            });
+            egui::CollapsingHeader::new("Host options")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::Grid::new("host_opts")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Session folder");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.session_dir_str)
+                                        .desired_width(ui.available_width() - 75.0),
+                                );
+                                if ui.button("Browse").clicked() {
+                                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                        self.session_dir_str = d.to_string_lossy().into_owned();
+                                        self.refresh_host_roster();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Direct address");
+                            ui.add(wide(&mut self.server_addr_str));
+                            ui.end_row();
+                            ui.label("Port / password");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.server_port_str)
+                                        .desired_width(60.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.server_pw_str)
+                                        .desired_width(140.0)
+                                        .hint_text("optional password"),
+                                );
+                                ui.checkbox(&mut self.no_server, "Sync only");
+                            });
+                            ui.end_row();
+                        });
+                });
+        }
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
-        // Card 2: Visual Player Roster + Cog-Swap Controls
         let has_seed = PathBuf::from(self.session_dir_str.trim())
             .join("current.archipelago")
             .is_file();
@@ -1742,216 +1340,68 @@ impl App {
             .map(|s| (fold(&s.name), s.clone()))
             .collect();
 
-        let mut joining_n = 0usize;
-        let mut swapping_n = 0usize;
-        let mut leaving_n = 0usize;
-        for (k, s) in &staged_map {
-            match active_map.get(k) {
-                None if has_seed => joining_n += 1,
-                Some(a) if a.game != s.game => swapping_n += 1,
-                _ => {}
+        ui.horizontal(|ui| {
+            ui.strong(format!("Players ({})", self.staged_yamls.len()));
+            if ui.button("Add .yaml...").clicked() {
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("YAML", &["yaml", "yml"])
+                    .pick_files()
+                {
+                    self.add_host_yamls(files);
+                }
             }
-        }
-        for k in active_map.keys() {
-            if !staged_map.contains_key(k) {
-                leaving_n += 1;
+            if ui.button("Refresh").clicked() {
+                self.refresh_host_roster();
             }
-        }
+            ui.weak("(or drag & drop .yaml files)");
+        });
 
         let mut to_remove: Option<String> = None;
         let mut to_restore: Option<String> = None;
 
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("2. Players ({})", self.staged_yamls.len()))
-                        .strong()
-                        .size(16.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("+ Add .yaml...").clicked() {
-                        if let Some(files) = rfd::FileDialog::new()
-                            .set_title("Add Player YAML File(s)")
-                            .add_filter("Archipelago YAML", &["yaml", "yml"])
-                            .pick_files()
-                        {
-                            self.add_host_yamls(files);
-                        }
-                    }
-                    if ui.button("Refresh").clicked() {
-                        self.refresh_host_roster();
-                    }
-                });
-            });
-            ui.label(
-                RichText::new(
-                    "Drag & drop .yaml files here, or have friends send theirs from the Play tab. Remove or add players, then hit Cog-Swap.",
-                )
-                .weak()
-                .size(12.0),
-            );
-            ui.add_space(6.0);
-
-            if self.staged_yamls.is_empty() && active_map.is_empty() {
-                ui.label(RichText::new("No players yet — drag .yaml files onto this window or click '+ Add .yaml...'").weak().italics());
-            } else {
-                // Show all staged players with status badges
+        egui::ScrollArea::vertical()
+            .id_salt("host_roster")
+            .max_height(130.0)
+            .show(ui, |ui| {
+                if self.staged_yamls.is_empty() && active_map.is_empty() {
+                    ui.weak("No player YAMLs yet.");
+                }
                 for s in &self.staged_yamls {
                     let key = fold(&s.name);
+                    let note = match active_map.get(&key) {
+                        None if has_seed => "joining".to_owned(),
+                        Some(a) if a.game != s.game => format!("swap from {}", a.game),
+                        Some(a) => format!("{}/{}", a.checks_done, a.checks_total),
+                        None => "ready".to_owned(),
+                    };
                     ui.horizontal(|ui| {
-                        match active_map.get(&key) {
-                            None if has_seed => {
-                                badge(ui, "JOINING", Color32::from_rgb(38, 145, 92));
-                            }
-                            Some(a) if a.game != s.game => {
-                                badge(ui, "SWAPPING", Color32::from_rgb(195, 130, 30));
-                            }
-                            Some(_) => {
-                                badge(ui, "ACTIVE", Color32::from_rgb(56, 102, 196));
-                            }
-                            None => {
-                                badge(ui, "READY", Color32::from_rgb(80, 88, 108));
-                            }
-                        }
-                        ui.label(RichText::new(&s.name).strong());
+                        ui.label(&s.name);
                         ui.weak("—");
-                        if let Some(a) = active_map.get(&key) {
-                            if a.game != s.game {
-                                ui.label(format!("{} -> {}", a.game, s.game));
-                            } else {
-                                ui.label(&s.game);
-                            }
-                        } else {
-                            ui.label(&s.game);
+                        ui.label(&s.game);
+                        ui.weak(format!("[{note}]"));
+                        if ui.small_button("Remove").clicked() {
+                            to_remove = Some(s.name.clone());
                         }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Remove").clicked() {
-                                to_remove = Some(s.name.clone());
-                            }
-                            if let Some(a) = active_map.get(&key) {
-                                if a.game == s.game && a.checks_total > 0 {
-                                    ui.add(
-                                        egui::ProgressBar::new(
-                                            a.checks_done as f32 / a.checks_total as f32,
-                                        )
-                                        .desired_width(110.0)
-                                        .text(format!("{}/{}", a.checks_done, a.checks_total)),
-                                    );
-                                }
-                            }
-                        });
                     });
                 }
-
-                // Show active players removed from Players/ (about to depart on Cog-Swap) with 1-click Undo!
                 for (k, a) in &active_map {
                     if !staged_map.contains_key(k) {
                         ui.horizontal(|ui| {
-                            badge(ui, "LEAVING", Color32::from_rgb(175, 55, 62));
-                            ui.label(RichText::new(&a.name).strikethrough());
-                            ui.weak("—");
-                            ui.label(RichText::new(&a.game).weak());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let can_undo = self
-                                        .removed_yamls
-                                        .iter()
-                                        .any(|r| fold(&r.name) == *k);
-                                    if can_undo && ui.small_button("Undo").clicked() {
-                                        to_restore = Some(a.name.clone());
-                                    }
-                                },
-                            );
+                            ui.weak(format!("{} — {} [leaving]", a.name, a.game));
+                            if self.removed_yamls.iter().any(|r| fold(&r.name) == *k)
+                                && ui.small_button("Undo").clicked()
+                            {
+                                to_restore = Some(a.name.clone());
+                            }
                         });
                     }
                 }
-            }
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if !has_seed {
-                    if ui
-                        .add_enabled(
-                            idle && !self.staged_yamls.is_empty(),
-                            primary_btn(
-                                "Generate World & Play",
-                                Color32::from_rgb(40, 140, 88),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.run_host_generate_async(ctx);
-                    }
-                } else {
-                    let changes = joining_n + swapping_n + leaving_n;
-                    let swap_lbl = if changes > 0 {
-                        format!("Cog-Swap ({changes} pending change{})", if changes == 1 { "" } else { "s" })
-                    } else {
-                        "Cog-Swap (Rebalance)".into()
-                    };
-                    if ui
-                        .add_enabled(
-                            idle && !self.staged_yamls.is_empty(),
-                            primary_btn(&swap_lbl, Color32::from_rgb(205, 118, 30)),
-                        )
-                        .clicked()
-                    {
-                        self.run_host_cog_swap_async(ctx, false);
-                    }
-                    if ui
-                        .add_enabled(
-                            idle && !self.staged_yamls.is_empty(),
-                            egui::Button::new("Preview (Dry-Run)").min_size(Vec2::new(0.0, 36.0)),
-                        )
-                        .clicked()
-                    {
-                        self.run_host_cog_swap_async(ctx, true);
-                    }
-                    if is_hosting
-                        && ui
-                            .add_enabled(
-                                idle,
-                                egui::Button::new("Resync .apworlds")
-                                    .min_size(Vec2::new(0.0, 36.0)),
-                            )
-                            .on_hover_text(
-                                "Rescan your custom_worlds/ folder and push updates to friends.",
-                            )
-                            .clicked()
-                    {
-                        if let (Ok(ap_env), Some(rh)) =
-                            (self.resolved_ap_env(), self.running_host.as_ref())
-                        {
-                            let eng = self.resolved_engine(&ap_env).ok();
-                            match rh.session.build_published(
-                                &ap_env,
-                                eng.as_ref(),
-                                &rh.pack_name,
-                                &rh.server_address,
-                                rh.password.is_some(),
-                                rh.tunnel_enabled,
-                                true,
-                            ) {
-                                Ok(p) => {
-                                    let _ = rh.peer_server.state.update(p);
-                                    self.set_ok("Refreshed .apworlds & patches for friends.");
-                                }
-                                Err(e) => self.set_err(e.message),
-                            }
-                        }
-                    }
-                }
             });
-        });
 
         if let Some(name) = to_remove {
             if let Ok(sess) = HostSession::open(&PathBuf::from(self.session_dir_str.trim())) {
                 match sess.remove_player(&name) {
-                    Ok(_) => self.set_ok(format!(
-                        "Marked {name} as leaving — click Cog-Swap to rebalance (or Undo)."
-                    )),
+                    Ok(_) => self.set_ok(format!("Marked {name} for removal.")),
                     Err(e) => self.set_err(e.message),
                 }
             }
@@ -1960,52 +1410,100 @@ impl App {
         if let Some(name) = to_restore {
             if let Ok(sess) = HostSession::open(&PathBuf::from(self.session_dir_str.trim())) {
                 match sess.restore_player(&name) {
-                    Ok(_) => self.set_ok(format!("Restored {name} to roster.")),
+                    Ok(_) => self.set_ok(format!("Restored {name}.")),
                     Err(e) => self.set_err(e.message),
                 }
             }
             self.refresh_host_roster();
         }
 
-        // Collapsible MultiServer Console
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let has_players = !self.staged_yamls.is_empty();
+            if !has_seed {
+                if ui
+                    .add_enabled(idle && has_players, egui::Button::new("Generate world"))
+                    .clicked()
+                {
+                    self.run_host_generate_async(ctx);
+                }
+            } else {
+                if ui
+                    .add_enabled(idle && has_players, egui::Button::new("Cog-Swap"))
+                    .clicked()
+                {
+                    self.run_host_cog_swap_async(ctx, false);
+                }
+                if ui
+                    .add_enabled(idle && has_players, egui::Button::new("Dry-run"))
+                    .clicked()
+                {
+                    self.run_host_cog_swap_async(ctx, true);
+                }
+            }
+            if self.running_host.is_some()
+                && ui
+                    .add_enabled(idle, egui::Button::new("Resync files"))
+                    .clicked()
+            {
+                if let (Ok(ap_env), Some(rh)) = (self.resolved_ap_env(), self.running_host.as_ref())
+                {
+                    let eng = self.resolved_engine(&ap_env).ok();
+                    match rh.session.build_published(
+                        &ap_env,
+                        eng.as_ref(),
+                        &rh.pack_name,
+                        &rh.server_address,
+                        rh.password.is_some(),
+                        rh.tunnel_enabled,
+                        true,
+                    ) {
+                        Ok(p) => {
+                            let _ = rh.peer_server.state.update(p);
+                            self.set_ok("Refreshed synced files.");
+                        }
+                        Err(e) => self.set_err(e.message),
+                    }
+                }
+            }
+        });
+
         if let Some(rh) = self.running_host.as_ref() {
             if let Some(log_arc) = &rh.server_logs {
-                ui.add_space(10.0);
-                egui::CollapsingHeader::new("Archipelago MultiServer Console")
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("MultiServer console")
                     .default_open(false)
                     .show(ui, |ui| {
-                        card_frame().show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("ms_console")
-                                .max_height(140.0)
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    if let Ok(q) = log_arc.lock() {
-                                        for line in q.iter() {
-                                            ui.monospace(line);
-                                        }
-                                    }
-                                });
-                            ui.horizontal(|ui| {
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.console_input)
-                                        .desired_width(ui.available_width() - 70.0)
-                                        .hint_text("/players, /send, /hint..."),
-                                );
-                                let enter = resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if (enter || ui.button("Send").clicked())
-                                    && !self.console_input.trim().is_empty()
-                                {
-                                    let cmd = self.console_input.trim().to_owned();
-                                    self.console_input.clear();
-                                    if let Ok(mut guard) = rh.supervisor.lock() {
-                                        if let Some(sup) = guard.as_mut() {
-                                            let _ = sup.send_command(&cmd);
-                                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("ms_console")
+                            .max_height(110.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if let Ok(q) = log_arc.lock() {
+                                    for line in q.iter() {
+                                        ui.monospace(line);
                                     }
                                 }
                             });
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.console_input)
+                                    .desired_width(ui.available_width() - 60.0)
+                                    .hint_text("/players, /send, /hint..."),
+                            );
+                            let enter =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (enter || ui.button("Send").clicked())
+                                && !self.console_input.trim().is_empty()
+                            {
+                                let cmd = self.console_input.trim().to_owned();
+                                self.console_input.clear();
+                                if let Ok(mut guard) = rh.supervisor.lock() {
+                                    if let Some(sup) = guard.as_mut() {
+                                        let _ = sup.send_command(&cmd);
+                                    }
+                                }
+                            }
                         });
                     });
             }
