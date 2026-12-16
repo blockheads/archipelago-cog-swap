@@ -20,8 +20,8 @@ Go to the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swa
 1. **Open the app**
    * **Windows:** Double-click `acs-windows-x86_64.exe`.
    * **Linux:** Right-click `acs-linux-x86_64` → Properties → Allow executing as program (or run `chmod +x acs-linux-x86_64` once), then double-click it.
-2. **Pick your Archipelago folder** *(only if asked)*
-   * Open **Setup** (opens automatically if not found), click **Browse**, pick your Archipelago folder, and click **Save**.
+2. **Pick your Archipelago folder** *(if not already filled in)*
+   * Click **Browse** next to **Archipelago folder**, pick your Archipelago folder, and click **Save**.
 3. **Paste the room code**
    * Paste the code your host sent you into **Room code**.
 4. **Send your `.yaml` file**
@@ -39,7 +39,7 @@ Go to the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swa
 
 1. **Open the app**
    * Double-click `acs` inside the folder you unzipped, then click **Host** at the top.
-   * If asked, pick your Archipelago folder under **Setup** (hosting needs an Archipelago folder with Python installed).
+   * Make sure **Archipelago folder** points to your Archipelago folder (with Python installed).
 2. **Start your room**
    * Type a **Room name**, keep **Tunnel** checked (no port forwarding needed), and click **Start hosting**.
    * Click **Copy room code** and send it to your friends.

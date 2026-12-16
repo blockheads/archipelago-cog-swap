@@ -119,7 +119,7 @@ fn prefers_x11(display: bool, wayland: bool) -> bool {
 pub fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([620.0, 540.0])
+            .with_inner_size([660.0, 620.0])
             .with_drag_and_drop(true)
             .with_title(concat!("Archipelago Cog Swap ", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
@@ -1004,70 +1004,6 @@ impl eframe::App for App {
                 }
             });
 
-            ui.add_space(4.0);
-
-            // Collapsible Setup (auto-open only if Archipelago folder isn't set)
-            let set_up = !self.ap_root_str.trim().is_empty();
-            egui::CollapsingHeader::new("Setup")
-                .default_open(!set_up)
-                .show(ui, |ui| {
-                    egui::Grid::new("setup_grid")
-                        .num_columns(2)
-                        .spacing([8.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label("Archipelago folder");
-                            ui.horizontal(|ui| {
-                                let w = (ui.available_width() - 108.0).max(120.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.ap_root_str)
-                                        .desired_width(w)
-                                        .hint_text("folder containing custom_worlds"),
-                                );
-                                if ui.button("Browse").clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        self.ap_root_str = dir.to_string_lossy().into_owned();
-                                        self.save_settings();
-                                    }
-                                }
-                                if ui.button("Auto").clicked() {
-                                    if let Some(p) = ap_env::auto_detect() {
-                                        self.ap_root_str = p.to_string_lossy().into_owned();
-                                        self.save_settings();
-                                    } else {
-                                        self.set_err("Could not find Archipelago folder.");
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                        });
-
-                    egui::CollapsingHeader::new("Advanced")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            egui::Grid::new("adv_grid")
-                                .num_columns(2)
-                                .spacing([8.0, 4.0])
-                                .show(ui, |ui| {
-                                    ui.label("Cache folder");
-                                    ui.add(wide(&mut self.store_str));
-                                    ui.end_row();
-                                    ui.label("Speed limit");
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.speed_limit)
-                                            .range(0.0..=1000.0)
-                                            .speed(0.5)
-                                            .suffix(" MB/s"),
-                                    );
-                                    ui.end_row();
-                                });
-                        });
-
-                    if ui.button("Save").clicked() {
-                        self.save_settings();
-                        self.set_ok("Saved setup.");
-                    }
-                });
-
             ui.separator();
 
             match self.mode {
@@ -1129,18 +1065,75 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn ui_ap_folder_row(&mut self, ui: &mut egui::Ui) {
+        ui.label("Archipelago folder");
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 108.0).max(120.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.ap_root_str)
+                    .desired_width(w)
+                    .hint_text("folder containing custom_worlds"),
+            );
+            if ui.button("Browse").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.ap_root_str = dir.to_string_lossy().into_owned();
+                    self.save_settings();
+                }
+            }
+            if ui.button("Auto").clicked() {
+                if let Some(p) = ap_env::auto_detect() {
+                    self.ap_root_str = p.to_string_lossy().into_owned();
+                    self.save_settings();
+                } else {
+                    self.set_err("Could not find Archipelago folder.");
+                }
+            }
+        });
+        ui.end_row();
+    }
+
     fn ui_play(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let idle = self.busy.is_none();
 
         egui::Grid::new("play_inputs")
             .num_columns(2)
-            .spacing([8.0, 4.0])
+            .spacing([8.0, 5.0])
             .show(ui, |ui| {
+                self.ui_ap_folder_row(ui);
+                ui.label("Cache folder");
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 64.0).max(120.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.store_str).desired_width(w));
+                    if ui.button("Browse").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.store_str = dir.to_string_lossy().into_owned();
+                            self.save_settings();
+                        }
+                    }
+                });
+                ui.end_row();
                 ui.label("Room code");
                 ui.add(wide(&mut self.room_code_input).hint_text("paste the host's room code"));
                 ui.end_row();
                 ui.label("Slot name");
-                ui.add(wide(&mut self.slot_str).hint_text("optional"));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.slot_str)
+                            .desired_width(180.0)
+                            .hint_text("optional"),
+                    );
+                    ui.label("Speed limit");
+                    ui.add(
+                        egui::DragValue::new(&mut self.speed_limit)
+                            .range(0.0..=1000.0)
+                            .speed(0.5)
+                            .suffix(" MB/s"),
+                    );
+                    if ui.button("Save").clicked() {
+                        self.save_settings();
+                        self.set_ok("Saved settings.");
+                    }
+                });
                 ui.end_row();
             });
 
@@ -1238,7 +1231,76 @@ impl App {
     fn ui_host(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let idle = self.busy.is_none();
         let live_code = self.running_host.as_ref().map(|rh| rh.room_code.clone());
+        let hosting = live_code.is_some();
 
+        egui::Grid::new("host_fields")
+            .num_columns(2)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                self.ui_ap_folder_row(ui);
+                ui.label("Session folder");
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 64.0).max(120.0);
+                    ui.add_enabled(
+                        !hosting,
+                        egui::TextEdit::singleline(&mut self.session_dir_str).desired_width(w),
+                    );
+                    if ui
+                        .add_enabled(!hosting, egui::Button::new("Browse"))
+                        .clicked()
+                    {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            self.session_dir_str = d.to_string_lossy().into_owned();
+                            self.refresh_host_roster();
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Python");
+                ui.add(wide(&mut self.python_str).hint_text("auto-detected"));
+                ui.end_row();
+                ui.label("Engine folder");
+                ui.add(wide(&mut self.engine_str));
+                ui.end_row();
+                ui.label("Room name");
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        !hosting,
+                        egui::TextEdit::singleline(&mut self.pack_name_str).desired_width(180.0),
+                    );
+                    ui.add_enabled(
+                        !hosting,
+                        egui::Checkbox::new(&mut self.use_tunnel, "Tunnel (no port forwarding)"),
+                    );
+                    ui.add_enabled(
+                        !hosting,
+                        egui::Checkbox::new(&mut self.no_server, "Sync only"),
+                    );
+                });
+                ui.end_row();
+                ui.label("Port / password");
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        !hosting,
+                        egui::TextEdit::singleline(&mut self.server_port_str).desired_width(56.0),
+                    );
+                    ui.add_enabled(
+                        !hosting,
+                        egui::TextEdit::singleline(&mut self.server_pw_str)
+                            .desired_width(110.0)
+                            .hint_text("password"),
+                    );
+                    ui.label("Direct");
+                    ui.add_enabled(
+                        !hosting,
+                        egui::TextEdit::singleline(&mut self.server_addr_str)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
         if let Some(code) = live_code {
             let mut stop = false;
             ui.horizontal(|ui| {
@@ -1265,63 +1327,17 @@ impl App {
             }
         } else {
             ui.horizontal(|ui| {
-                ui.label("Room name");
-                ui.add(egui::TextEdit::singleline(&mut self.pack_name_str).desired_width(180.0));
-                ui.checkbox(&mut self.use_tunnel, "Tunnel");
                 if ui
                     .add_enabled(idle, egui::Button::new("Start hosting"))
                     .clicked()
                 {
                     self.start_host(ctx);
                 }
+                if ui.button("Save settings").clicked() {
+                    self.save_settings();
+                    self.set_ok("Saved settings.");
+                }
             });
-            egui::CollapsingHeader::new("Host options")
-                .default_open(false)
-                .show(ui, |ui| {
-                    egui::Grid::new("host_opts")
-                        .num_columns(2)
-                        .spacing([8.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label("Session folder");
-                            ui.horizontal(|ui| {
-                                let w = (ui.available_width() - 68.0).max(120.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.session_dir_str)
-                                        .desired_width(w),
-                                );
-                                if ui.button("Browse").clicked() {
-                                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                                        self.session_dir_str = d.to_string_lossy().into_owned();
-                                        self.refresh_host_roster();
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                            ui.label("Direct address");
-                            ui.add(wide(&mut self.server_addr_str));
-                            ui.end_row();
-                            ui.label("Port / password");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.server_port_str)
-                                        .desired_width(60.0),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.server_pw_str)
-                                        .desired_width(140.0)
-                                        .hint_text("optional password"),
-                                );
-                                ui.checkbox(&mut self.no_server, "Sync only");
-                            });
-                            ui.end_row();
-                            ui.label("Python");
-                            ui.add(wide(&mut self.python_str).hint_text("auto-detected"));
-                            ui.end_row();
-                            ui.label("Engine folder");
-                            ui.add(wide(&mut self.engine_str));
-                            ui.end_row();
-                        });
-                });
         }
 
         ui.add_space(6.0);
@@ -1484,42 +1500,38 @@ impl App {
 
         if let Some(rh) = self.running_host.as_ref() {
             if let Some(log_arc) = &rh.server_logs {
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new("MultiServer console")
-                    .default_open(false)
+                ui.separator();
+                ui.strong("MultiServer console");
+                egui::ScrollArea::vertical()
+                    .id_salt("ms_console")
+                    .max_height(100.0)
+                    .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("ms_console")
-                            .max_height(110.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if let Ok(q) = log_arc.lock() {
-                                    for line in q.iter() {
-                                        ui.monospace(line);
-                                    }
-                                }
-                            });
-                        ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.console_input)
-                                    .desired_width(ui.available_width() - 60.0)
-                                    .hint_text("/players, /send, /hint..."),
-                            );
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if (enter || ui.button("Send").clicked())
-                                && !self.console_input.trim().is_empty()
-                            {
-                                let cmd = self.console_input.trim().to_owned();
-                                self.console_input.clear();
-                                if let Ok(mut guard) = rh.supervisor.lock() {
-                                    if let Some(sup) = guard.as_mut() {
-                                        let _ = sup.send_command(&cmd);
-                                    }
-                                }
+                        if let Ok(q) = log_arc.lock() {
+                            for line in q.iter() {
+                                ui.monospace(line);
                             }
-                        });
+                        }
                     });
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.console_input)
+                            .desired_width((ui.available_width() - 60.0).max(120.0))
+                            .hint_text("/players, /send, /hint..."),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (enter || ui.button("Send").clicked())
+                        && !self.console_input.trim().is_empty()
+                    {
+                        let cmd = self.console_input.trim().to_owned();
+                        self.console_input.clear();
+                        if let Ok(mut guard) = rh.supervisor.lock() {
+                            if let Some(sup) = guard.as_mut() {
+                                let _ = sup.send_command(&cmd);
+                            }
+                        }
+                    }
+                });
             }
         }
     }
