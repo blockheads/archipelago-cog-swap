@@ -1,0 +1,996 @@
+//! Host-to-client P2P sync & auto-accept YAML upload over `iroh`.
+//!
+//! Protocol (`ALPN = b"acs/1"`), one bidirectional stream per request:
+//! - `pack` / `pack.gz` -> current `Pack` JSON (live-reloadable on `/cog-swap`)
+//! - `file <hash> <offset>` -> `1` + raw bytes from offset, or `0`
+//! - `zfile <hash> <offset>` -> `1` + u64_le(compressed_size) + zstd bytes, or `2` (use `file`), or `0`
+//! - `upload_yaml <token> <size> <filename>\n<yaml bytes>` -> `1` + JSON `{"saved": "..."}` or `0` + error message
+use crate::{files, pack::Pack, store::Store, Error, Result};
+use iroh::{
+    endpoint::{presets, BindOpts, Connection, RelayMode},
+    protocol::{AcceptError, ProtocolHandler, Router},
+    Endpoint, EndpointAddr, EndpointId, SecretKey,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
+    time::Duration,
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+const ALPN: &[u8] = b"acs/1";
+const STREAMS: usize = 8;
+const MAX_YAML_BYTES: u64 = 512 * 1024;
+
+/// Parsed shareable room code (`<iroh_endpoint_id>` or `<iroh_endpoint_id>:<token>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomCode {
+    pub endpoint_id: String,
+    pub token: Option<String>,
+}
+
+impl RoomCode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim();
+        let (id_part, token) = match s.split_once(':') {
+            Some((id, tok)) if !tok.trim().is_empty() => (id.trim(), Some(tok.trim().to_owned())),
+            _ => (s, None),
+        };
+        let _: EndpointId = id_part
+            .parse()
+            .map_err(|_| Error::new("invalid_code", "That is not a valid acs room code."))?;
+        Ok(Self {
+            endpoint_id: id_part.to_owned(),
+            token,
+        })
+    }
+
+    pub fn format(endpoint_id: &str, token: Option<&str>) -> String {
+        match token {
+            Some(t) if !t.is_empty() => format!("{endpoint_id}:{t}"),
+            _ => endpoint_id.to_owned(),
+        }
+    }
+}
+
+/// Generates or loads a persistent 16-hex-char room token for auto-accepting friend YAMLs.
+pub fn room_token(path: &Path) -> Result<String> {
+    if let Ok(s) = std::fs::read_to_string(path) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Ok(t.to_owned());
+        }
+    }
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|e| Error::new("io_error", e.to_string()))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    files::write_atomic(path, hex.as_bytes())?;
+    Ok(hex)
+}
+
+/// Host's persistent iroh secret key.
+pub fn secret(path: &Path) -> Result<SecretKey> {
+    if let Ok(bytes) = std::fs::read(path) {
+        let key: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| Error::new("invalid_key", "The host key file is damaged."))?;
+        return Ok(SecretKey::from_bytes(&key));
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|e| Error::new("io_error", e.to_string()))?;
+    files::write_atomic(path, &key)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(SecretKey::from_bytes(&key))
+}
+
+/// Current host-published state (wrapped in `RwLock` so `/cog-swap` swaps it atomically in-place).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Published {
+    pub pack: Pack,
+    /// BLAKE3 hash -> absolute path on host disk.
+    pub files: BTreeMap<String, PathBuf>,
+    /// Cache directory for zstd-compressed variants of larger files.
+    pub cache_dir: PathBuf,
+}
+
+impl Published {
+    pub fn file(&self, hash: &str) -> Option<PathBuf> {
+        self.files.get(hash).cloned().filter(|p| p.is_file())
+    }
+
+    pub fn compressed(&self, hash: &str) -> Result<Option<PathBuf>> {
+        let Some(path) = self.file(hash) else {
+            return Ok(None);
+        };
+        let packed = self.cache_dir.join(format!("{hash}.zst"));
+        let raw_flag = self.cache_dir.join(format!("{hash}.raw"));
+        if packed.is_file() {
+            return Ok(Some(packed));
+        }
+        if raw_flag.is_file() {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(&self.cache_dir)?;
+        let temp = tempfile::NamedTempFile::new_in(&self.cache_dir)?;
+        let mut src = std::fs::File::open(&path)?;
+        let orig_len = src.metadata()?.len();
+        let mut enc = zstd::stream::Encoder::new(temp.as_file(), 3)?;
+        std::io::copy(&mut src, &mut enc)?;
+        enc.finish()?;
+        let comp_len = temp.as_file().metadata()?.len();
+        if comp_len.saturating_mul(10) > orig_len.saturating_mul(9) {
+            std::fs::write(&raw_flag, b"")?;
+            return Ok(None);
+        }
+        temp.persist(&packed).map_err(|e| Error::from(e.error))?;
+        Ok(Some(packed))
+    }
+}
+
+pub type YamlCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
+
+/// Auto-accept YAML inbox on the host.
+pub struct YamlInbox {
+    pub players_dir: PathBuf,
+    pub token: Option<String>,
+    pub on_received: Option<YamlCallback>,
+}
+
+/// Live-updatable state shared between the host supervisor and the iroh protocol handler.
+pub struct SharedState {
+    inner: RwLock<(Published, Vec<u8>, Vec<u8>)>,
+    inbox: Option<YamlInbox>,
+}
+
+impl SharedState {
+    pub fn new(published: Published, inbox: Option<YamlInbox>) -> Result<Arc<Self>> {
+        let json = serde_json::to_vec(&published.pack)?;
+        let gz = crate::pack::encode(&published.pack)?;
+        Ok(Arc::new(Self {
+            inner: RwLock::new((published, json, gz)),
+            inbox,
+        }))
+    }
+
+    /// Atomically replaces the published pack (e.g., immediately after `/cog-swap`).
+    pub fn update(&self, published: Published) -> Result<()> {
+        let json = serde_json::to_vec(&published.pack)?;
+        let gz = crate::pack::encode(&published.pack)?;
+        *self.inner.write().unwrap() = (published, json, gz);
+        Ok(())
+    }
+
+    pub fn current_pack(&self) -> Pack {
+        self.inner.read().unwrap().0.pack.clone()
+    }
+}
+
+fn failure(e: impl std::fmt::Display) -> Error {
+    Error::new(
+        "peer_unavailable",
+        format!("Could not reach the host ({e}). Make sure the host is running `acs host`."),
+    )
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?)
+}
+
+#[derive(Default)]
+struct Sent {
+    files: AtomicU64,
+    bytes: AtomicU64,
+}
+
+#[derive(Clone)]
+struct Handler(Arc<SharedState>);
+
+impl std::fmt::Debug for Handler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcsHandler")
+    }
+}
+
+async fn read_header(recv: &mut iroh::endpoint::RecvStream) -> Result<(String, Vec<u8>)> {
+    let mut got = vec![];
+    let mut buf = [0u8; 512];
+    while !got.contains(&b'\n') && got.len() < 1024 {
+        match recv.read(&mut buf).await.map_err(failure)? {
+            Some(n) => got.extend_from_slice(&buf[..n]),
+            None => break,
+        }
+    }
+    let end = got.iter().position(|b| *b == b'\n').unwrap_or(got.len());
+    let rest = got.get(end + 1..).unwrap_or_default().to_vec();
+    got.truncate(end);
+    Ok((String::from_utf8_lossy(&got).into_owned(), rest))
+}
+
+impl Handler {
+    async fn answer(
+        &self,
+        mut send: iroh::endpoint::SendStream,
+        mut recv: iroh::endpoint::RecvStream,
+        sent: &Sent,
+    ) -> Result<()> {
+        let (request, rest) = read_header(&mut recv).await?;
+        let mut words = request.split_whitespace();
+        let cmd = words.next();
+
+        if let Some(after_cmd) = request.strip_prefix("upload_yaml ") {
+            let mut parts = after_cmd.splitn(3, ' ');
+            let token = parts.next().unwrap_or("");
+            let size = parts.next().and_then(|s| s.parse::<u64>().ok());
+            let filename = parts.next().unwrap_or("").trim();
+            return self
+                .handle_upload_yaml(send, recv, rest, token, filename, size)
+                .await;
+        }
+
+        match (
+            cmd,
+            words.next(),
+            words.next().and_then(|o| o.parse::<u64>().ok()),
+        ) {
+            (Some("pack"), None, None) => {
+                let bytes = self.0.inner.read().unwrap().1.clone();
+                send.write_all(&bytes).await.map_err(failure)?;
+            }
+            (Some("pack.gz"), None, None) => {
+                let bytes = self.0.inner.read().unwrap().2.clone();
+                send.write_all(&bytes).await.map_err(failure)?;
+            }
+            (Some("file"), Some(hash), Some(offset)) => {
+                let path = self.0.inner.read().unwrap().0.file(hash);
+                match path {
+                    Some(path) => {
+                        let mut file = tokio::fs::File::open(path).await?;
+                        file.seek(std::io::SeekFrom::Start(offset)).await?;
+                        send.write_all(b"1").await.map_err(failure)?;
+                        sent.files.fetch_add(1, Ordering::Relaxed);
+                        let mut buf = vec![0u8; 256 << 10];
+                        loop {
+                            let n = file.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            send.write_all(&buf[..n]).await.map_err(failure)?;
+                            sent.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                    }
+                    None => send.write_all(b"0").await.map_err(failure)?,
+                }
+            }
+            (Some("zfile"), Some(hash), Some(offset)) => {
+                let published = self.0.inner.read().unwrap().0.clone();
+                let hash_owned = hash.to_owned();
+                let packed = tokio::task::spawn_blocking(move || published.compressed(&hash_owned))
+                    .await
+                    .map_err(failure)??;
+                match packed {
+                    Some(path) => {
+                        let mut file = tokio::fs::File::open(path).await?;
+                        let total = file.metadata().await?.len();
+                        file.seek(std::io::SeekFrom::Start(offset.min(total)))
+                            .await?;
+                        send.write_all(b"1").await.map_err(failure)?;
+                        send.write_all(&total.to_le_bytes())
+                            .await
+                            .map_err(failure)?;
+                        sent.files.fetch_add(1, Ordering::Relaxed);
+                        let mut buf = vec![0u8; 256 << 10];
+                        loop {
+                            let n = file.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            send.write_all(&buf[..n]).await.map_err(failure)?;
+                            sent.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                    }
+                    None => send.write_all(b"2").await.map_err(failure)?,
+                }
+            }
+            _ => return Err(Error::new("bad_request", "Unknown P2P request.")),
+        }
+        send.finish().map_err(failure)?;
+        Ok(())
+    }
+
+    async fn handle_upload_yaml(
+        &self,
+        mut send: iroh::endpoint::SendStream,
+        mut recv: iroh::endpoint::RecvStream,
+        mut body: Vec<u8>,
+        token: &str,
+        filename: &str,
+        size: Option<u64>,
+    ) -> Result<()> {
+        let reject = |mut send: iroh::endpoint::SendStream, msg: String| async move {
+            let _ = send.write_all(b"0").await;
+            let _ = send.write_all(msg.as_bytes()).await;
+            let _ = send.finish();
+            Ok(())
+        };
+
+        let Some(inbox) = &self.0.inbox else {
+            return reject(send, "This host is not accepting YAML uploads.".into()).await;
+        };
+        if let Some(expected) = &inbox.token {
+            if token != expected {
+                return reject(send, "Invalid room token.".into()).await;
+            }
+        }
+        if files::safe_filename(filename).is_err() {
+            return reject(send, format!("Invalid YAML filename: {filename}")).await;
+        }
+        let lower = files::fold(filename);
+        if !(lower.ends_with(".yaml") || lower.ends_with(".yml")) {
+            return reject(send, "Only .yaml / .yml files are accepted.".into()).await;
+        }
+        let Some(expected_size) = size else {
+            return reject(send, "Missing YAML size.".into()).await;
+        };
+        if expected_size == 0 || expected_size > MAX_YAML_BYTES {
+            return reject(
+                send,
+                format!(
+                    "YAML size must be between 1 byte and {} KB.",
+                    MAX_YAML_BYTES / 1024
+                ),
+            )
+            .await;
+        }
+
+        let mut buf = [0u8; 16 << 10];
+        while (body.len() as u64) < expected_size {
+            match recv.read(&mut buf).await.map_err(failure)? {
+                Some(n) => {
+                    body.extend_from_slice(&buf[..n]);
+                    if (body.len() as u64) > expected_size {
+                        return reject(send, "Uploaded YAML exceeded declared size.".into()).await;
+                    }
+                }
+                None => break,
+            }
+        }
+        if body.len() as u64 != expected_size {
+            return reject(send, "Incomplete YAML upload.".into()).await;
+        }
+        // Basic UTF-8 + YAML structure sanity check before writing.
+        let text = match std::str::from_utf8(&body) {
+            Ok(s) => s,
+            Err(_) => return reject(send, "YAML file must be valid UTF-8 text.".into()).await,
+        };
+        if !text.contains(':') {
+            return reject(
+                send,
+                "File does not look like a valid Archipelago YAML.".into(),
+            )
+            .await;
+        }
+
+        let dest = inbox.players_dir.join(filename);
+        files::write_atomic(&dest, &body)?;
+        crate::say(
+            "yaml_received",
+            &format!(
+                "Auto-accepted YAML {} ({}) -> {}",
+                filename,
+                crate::size(expected_size),
+                dest.display()
+            ),
+            serde_json::json!({"file": filename, "size": expected_size, "path": dest}),
+        );
+        if let Some(cb) = &inbox.on_received {
+            cb(filename, &dest);
+        }
+
+        let resp = serde_json::json!({"saved": filename, "bytes": expected_size});
+        send.write_all(b"1").await.map_err(failure)?;
+        send.write_all(&serde_json::to_vec(&resp)?)
+            .await
+            .map_err(failure)?;
+        send.finish().map_err(failure)?;
+        Ok(())
+    }
+}
+
+impl ProtocolHandler for Handler {
+    async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
+        let sent = Arc::new(Sent::default());
+        let mut streams = tokio::task::JoinSet::new();
+        while let Ok((send, recv)) = connection.accept_bi().await {
+            let (me, sent) = (self.clone(), sent.clone());
+            streams.spawn(async move { me.answer(send, recv, &sent).await });
+        }
+        while streams.join_next().await.is_some() {}
+        let n = sent.files.load(Ordering::Relaxed);
+        if n > 0 {
+            let bytes = sent.bytes.load(Ordering::Relaxed);
+            crate::say(
+                "sent",
+                &format!("Sent a friend {n} files ({}).", crate::size(bytes)),
+                serde_json::json!({"files": n, "bytes": bytes}),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Handle to a running background P2P server (supports live pack reloads and clean shutdown).
+pub struct PeerServer {
+    pub endpoint_id: String,
+    pub local_addrs: Vec<SocketAddr>,
+    pub state: Arc<SharedState>,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl PeerServer {
+    pub fn start(
+        key: SecretKey,
+        state: Arc<SharedState>,
+        bind: Option<SocketAddr>,
+        port: Option<u16>,
+    ) -> Result<Self> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(String, Vec<SocketAddr>)>>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let state_bg = state.clone();
+
+        let thread = std::thread::spawn(move || -> Result<()> {
+            let rt = runtime()?;
+            rt.block_on(async move {
+                let mut builder = Endpoint::builder(presets::N0).secret_key(key);
+                if let Some(addr) = bind {
+                    builder = builder
+                        .relay_mode(RelayMode::Disabled)
+                        .bind_addr(addr)
+                        .map_err(failure)?;
+                } else if let Some(port) = port {
+                    builder = builder
+                        .clear_ip_transports()
+                        .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
+                        .map_err(failure)?
+                        .bind_addr_with_opts(
+                            SocketAddr::from(([0u16; 8], port)),
+                            BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(failure)?;
+                }
+                let endpoint = match builder.bind().await {
+                    Ok(ep) => ep,
+                    Err(e) => {
+                        let err = match port {
+                            Some(p) => Error::new(
+                                "port_in_use",
+                                format!("Could not listen on UDP port {p} ({e})."),
+                            ),
+                            None => failure(e),
+                        };
+                        let _ = ready_tx.send(Err(err.clone()));
+                        return Err(err);
+                    }
+                };
+                let id = endpoint.id().to_string();
+                let addrs: Vec<SocketAddr> = endpoint.bound_sockets();
+                let router = Router::builder(endpoint)
+                    .accept(ALPN, Handler(state_bg))
+                    .spawn();
+                let _ = ready_tx.send(Ok((id, addrs)));
+                let _ = stop_rx.await;
+                router.shutdown().await.map_err(failure)?;
+                Ok(())
+            })
+        });
+
+        let (endpoint_id, local_addrs) = ready_rx
+            .recv()
+            .map_err(|_| Error::new("peer_start_failed", "P2P thread exited unexpectedly."))??;
+
+        Ok(Self {
+            endpoint_id,
+            local_addrs,
+            state,
+            stop_tx: Some(stop_tx),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn shutdown(mut self) -> Result<()> {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.thread.take() {
+            h.join()
+                .map_err(|_| Error::new("peer_shutdown", "P2P thread panicked."))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PeerServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+async fn connect(endpoint_id: &str, direct: Option<SocketAddr>) -> Result<(Endpoint, Connection)> {
+    let id: EndpointId = endpoint_id
+        .trim()
+        .parse()
+        .map_err(|_| Error::new("invalid_code", "That is not a valid acs room code."))?;
+    let mut builder = Endpoint::builder(presets::N0);
+    let mut addr = EndpointAddr::new(id);
+    if let Some(a) = direct {
+        builder = builder.relay_mode(RelayMode::Disabled);
+        addr = addr.with_ip_addr(a);
+    }
+    let endpoint = builder.bind().await.map_err(failure)?;
+    let conn = tokio::time::timeout(Duration::from_secs(30), endpoint.connect(addr, ALPN))
+        .await
+        .map_err(failure)?
+        .map_err(failure)?;
+    Ok((endpoint, conn))
+}
+
+async fn ask(conn: &Connection, request: &str) -> Result<iroh::endpoint::RecvStream> {
+    let (mut send, recv) = conn.open_bi().await.map_err(failure)?;
+    send.write_all(request.as_bytes()).await.map_err(failure)?;
+    send.finish().map_err(failure)?;
+    Ok(recv)
+}
+
+pub fn fetch_pack(code: &RoomCode, direct: Option<SocketAddr>) -> Result<Pack> {
+    runtime()?.block_on(async {
+        let (endpoint, conn) = connect(&code.endpoint_id, direct).await?;
+        let gz = match ask(&conn, "pack.gz\n").await {
+            Ok(mut recv) => recv.read_to_end(64 << 20).await.unwrap_or_default(),
+            Err(_) => vec![],
+        };
+        let bytes = if gz.is_empty() {
+            ask(&conn, "pack\n")
+                .await?
+                .read_to_end(64 << 20)
+                .await
+                .map_err(failure)?
+        } else {
+            gz
+        };
+        conn.close(0u32.into(), b"done");
+        endpoint.close().await;
+        let pack = crate::pack::decode(&bytes)?;
+        pack.validate()?;
+        Ok(pack)
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct Want {
+    pub hash: String,
+    pub size: u64,
+    pub dest: PathBuf,
+    pub compress: bool,
+}
+
+pub fn fetch_files(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    store: &Store,
+    wanted: &[(String, u64)],
+) -> Result<()> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let wants: Vec<Want> = wanted
+        .iter()
+        .map(|(hash, size)| Want {
+            hash: hash.clone(),
+            size: *size,
+            dest: store.object(hash),
+            compress: true,
+        })
+        .collect();
+    let total: u64 = wants.iter().map(|w| w.size).sum();
+    crate::say(
+        "from_host",
+        &format!(
+            "Syncing {} files ({}) from host...",
+            wants.len(),
+            crate::size(total)
+        ),
+        serde_json::json!({"files": wants.len(), "bytes": total}),
+    );
+
+    runtime()?.block_on(async {
+        let (endpoint, conn) = connect(&code.endpoint_id, direct).await?;
+        let meter = Arc::new(crate::Meter::new("Syncing from host", total));
+        let gate = Arc::new(tokio::sync::Semaphore::new(STREAMS));
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut order = wants;
+        order.sort_by_key(|w| w.size);
+        for want in order {
+            let (conn, gate, meter) = (conn.clone(), gate.clone(), meter.clone());
+            jobs.spawn(async move {
+                let _turn = gate.acquire().await;
+                let ok = fetch_one(&conn, &want, &meter).await?;
+                if !ok {
+                    return Err(Error::new(
+                        "host_missing_file",
+                        format!("Host no longer has file {}.", want.hash),
+                    ));
+                }
+                Ok::<_, Error>(())
+            });
+        }
+        let mut result = Ok(());
+        while let Some(done) = jobs.join_next().await {
+            if let Err(e) = done.map_err(failure).and_then(|r| r) {
+                result = Err(e);
+            }
+        }
+        conn.close(0u32.into(), b"done");
+        endpoint.close().await;
+        result?;
+        meter.finish();
+        Ok(())
+    })
+}
+
+async fn receive(
+    recv: &mut iroh::endpoint::RecvStream,
+    out: &mut tokio::fs::File,
+    mut each: impl FnMut(&[u8]),
+) -> Result<()> {
+    let mut buf = vec![0u8; 256 << 10];
+    loop {
+        let want = crate::throttle::chunk(buf.len());
+        let n = recv
+            .read(&mut buf[..want])
+            .await
+            .map_err(failure)?
+            .unwrap_or(0);
+        if n == 0 {
+            return Ok(());
+        }
+        crate::check_cancel()?;
+        out.write_all(&buf[..n]).await?;
+        each(&buf[..n]);
+        tokio::time::sleep(crate::throttle::delay(n)).await;
+    }
+}
+
+async fn resume(part: &Path, have: u64) -> Result<tokio::fs::File> {
+    let mut out = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(part)
+        .await?;
+    out.set_len(have).await?;
+    out.seek(std::io::SeekFrom::Start(have)).await?;
+    Ok(out)
+}
+
+async fn fetch_packed(conn: &Connection, want: &Want, meter: &crate::Meter) -> Result<bool> {
+    let part = want.dest.with_extension("zpart");
+    let have = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
+    let mut recv = ask(conn, &format!("zfile {} {have}\n", want.hash)).await?;
+    let mut flag = [0u8];
+    if recv.read_exact(&mut flag).await.is_err() || flag[0] != b'1' {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Ok(false);
+    }
+    let mut total_buf = [0u8; 8];
+    if recv.read_exact(&mut total_buf).await.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Ok(false);
+    }
+    let total = u64::from_le_bytes(total_buf).max(1);
+    let have = have.min(total);
+    let mut out = resume(&part, have).await?;
+    let scale = want.size as f64 / total as f64;
+    let (mut got, mut counted) = (have, 0u64);
+    receive(&mut recv, &mut out, |b| {
+        got += b.len() as u64;
+        let now = ((got as f64 * scale) as u64).min(want.size);
+        meter.add(now.saturating_sub(counted));
+        counted = now;
+    })
+    .await?;
+    out.sync_all().await?;
+    drop(out);
+    if got != total {
+        return Err(failure("compressed transfer interrupted"));
+    }
+    meter.add(want.size.saturating_sub(counted));
+
+    let (from, dest, hash, size) = (
+        part.clone(),
+        want.dest.clone(),
+        want.hash.clone(),
+        want.size,
+    );
+    let ok = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let temp = dest.with_extension("part");
+        let mut src = zstd::stream::Decoder::new(std::fs::File::open(&from)?)?;
+        let mut w = crate::hash::Writer {
+            inner: std::fs::File::create(&temp)?,
+            hasher: blake3::Hasher::new(),
+        };
+        std::io::copy(&mut src, &mut w)?;
+        w.inner.sync_all()?;
+        let valid = w.hasher.count() == size && w.hasher.finalize().to_hex().as_str() == hash;
+        if valid {
+            std::fs::rename(&temp, &dest)?;
+        } else {
+            let _ = std::fs::remove_file(&temp);
+        }
+        let _ = std::fs::remove_file(&from);
+        Ok(valid)
+    })
+    .await
+    .map_err(failure)??;
+    if !ok {
+        return Err(Error::new(
+            "object_mismatch",
+            format!("{} arrived damaged; retry sync.", want.hash),
+        ));
+    }
+    Ok(true)
+}
+
+async fn fetch_one(conn: &Connection, want: &Want, meter: &crate::Meter) -> Result<bool> {
+    crate::check_cancel()?;
+    let (hash, size, dest) = (want.hash.as_str(), want.size, want.dest.as_path());
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let part = dest.with_extension("part");
+    if want.compress
+        && size >= 64 << 10
+        && !tokio::fs::try_exists(&part).await.unwrap_or(false)
+        && fetch_packed(conn, want, meter).await?
+    {
+        return Ok(true);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    let have = match tokio::fs::read(&part).await {
+        Ok(bytes) if (bytes.len() as u64) < size => {
+            hasher.update(&bytes);
+            bytes.len() as u64
+        }
+        _ => 0,
+    };
+    let mut recv = ask(conn, &format!("file {hash} {have}\n")).await?;
+    let mut flag = [0u8];
+    recv.read_exact(&mut flag).await.map_err(failure)?;
+    if flag[0] != b'1' {
+        return Ok(false);
+    }
+    meter.add(have);
+    let mut out = resume(&part, have).await?;
+    receive(&mut recv, &mut out, |b| {
+        hasher.update(b);
+        meter.add(b.len() as u64);
+    })
+    .await?;
+    out.sync_all().await?;
+    drop(out);
+    if hasher.count() != size || hasher.finalize().to_hex().as_str() != hash {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(Error::new(
+            "object_mismatch",
+            format!("{hash} arrived damaged; retry sync."),
+        ));
+    }
+    tokio::fs::rename(&part, dest).await?;
+    Ok(true)
+}
+
+/// Uploads a player's `.yaml` directly to the host (streamlined auto-accept).
+pub fn upload_yaml(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    yaml_path: &Path,
+    remote_name: Option<&str>,
+) -> Result<String> {
+    let bytes = std::fs::read(yaml_path)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_YAML_BYTES {
+        return Err(Error::new(
+            "invalid_yaml",
+            format!(
+                "YAML file must be non-empty and under {} KB.",
+                MAX_YAML_BYTES / 1024
+            ),
+        ));
+    }
+    let filename = remote_name
+        .map(str::to_owned)
+        .or_else(|| {
+            yaml_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .ok_or_else(|| Error::new("invalid_path", "Could not determine YAML filename."))?;
+    files::safe_filename(&filename)?;
+    let tok = code.token.as_deref().unwrap_or("-");
+
+    runtime()?.block_on(async {
+        let (endpoint, conn) = connect(&code.endpoint_id, direct).await?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(failure)?;
+        let header = format!("upload_yaml {tok} {} {filename}\n", bytes.len());
+        send.write_all(header.as_bytes()).await.map_err(failure)?;
+        send.write_all(&bytes).await.map_err(failure)?;
+        send.finish().map_err(failure)?;
+
+        let reply = recv.read_to_end(64 << 10).await.map_err(failure)?;
+        conn.close(0u32.into(), b"done");
+        endpoint.close().await;
+
+        if reply.first() == Some(&b'1') {
+            Ok(filename)
+        } else {
+            let reason = String::from_utf8_lossy(reply.get(1..).unwrap_or_default()).into_owned();
+            Err(Error::new(
+                "upload_rejected",
+                if reason.is_empty() {
+                    "Host rejected YAML upload.".into()
+                } else {
+                    reason
+                },
+            ))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::{Entry, FileKind, RoomInfo, SCHEMA};
+
+    #[test]
+    fn loopback_pack_sync_live_reload_and_yaml_upload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_files_dir = tmp.path().join("host_files");
+        let players_dir = tmp.path().join("Players");
+        let cache_dir = tmp.path().join("cache");
+        let client_store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&host_files_dir).unwrap();
+        std::fs::create_dir_all(&players_dir).unwrap();
+
+        let small_path = host_files_dir.join("mini.apworld");
+        std::fs::write(&small_path, b"mini-apworld-content").unwrap();
+        let (small_sz, small_hash) = crate::hash::file(&small_path).unwrap();
+
+        // Compressible >64KB file to exercise the zfile path as well.
+        let big_path = host_files_dir.join("big.apworld");
+        let big_data = b"archipelago-world-logic-data-".repeat(4000);
+        std::fs::write(&big_path, &big_data).unwrap();
+        let (big_sz, big_hash) = crate::hash::file(&big_path).unwrap();
+
+        let key = secret(&tmp.path().join("key")).unwrap();
+        let token = room_token(&tmp.path().join("token")).unwrap();
+
+        let mut file_map = BTreeMap::new();
+        file_map.insert(small_hash.clone(), small_path.clone());
+        file_map.insert(big_hash.clone(), big_path.clone());
+
+        let pack_v1 = Pack {
+            schema: SCHEMA,
+            name: "Test Session".into(),
+            host: key.public().to_string(),
+            room: RoomInfo {
+                server_address: "127.0.0.1:38281".into(),
+                has_password: false,
+                epoch: 1,
+                seed_name: Some("SEED1".into()),
+                active_players: vec![],
+            },
+            files: vec![
+                Entry {
+                    path: "custom_worlds/mini.apworld".into(),
+                    size: small_sz,
+                    hash: small_hash.clone(),
+                    kind: FileKind::ApWorld,
+                    slot_name: None,
+                },
+                Entry {
+                    path: "custom_worlds/big.apworld".into(),
+                    size: big_sz,
+                    hash: big_hash.clone(),
+                    kind: FileKind::ApWorld,
+                    slot_name: None,
+                },
+            ],
+        };
+
+        let published = Published {
+            pack: pack_v1.clone(),
+            files: file_map.clone(),
+            cache_dir: cache_dir.clone(),
+        };
+        let state = SharedState::new(
+            published,
+            Some(YamlInbox {
+                players_dir: players_dir.clone(),
+                token: Some(token.clone()),
+                on_received: None,
+            }),
+        )
+        .unwrap();
+
+        let server = PeerServer::start(
+            key,
+            state.clone(),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            None,
+        )
+        .unwrap();
+        let direct = server.local_addrs[0];
+        let code = RoomCode::parse(&RoomCode::format(&server.endpoint_id, Some(&token))).unwrap();
+
+        // 1. Fetch pack v1
+        let got_pack = fetch_pack(&code, Some(direct)).unwrap();
+        assert_eq!(got_pack.room.epoch, 1);
+        assert_eq!(got_pack.files.len(), 2);
+
+        // 2. Fetch both raw and zstd-compressed files into client store
+        let store = Store::open(&client_store_dir).unwrap();
+        fetch_files(
+            &code,
+            Some(direct),
+            &store,
+            &[(small_hash.clone(), small_sz), (big_hash.clone(), big_sz)],
+        )
+        .unwrap();
+        assert!(store.has(&small_hash, small_sz));
+        assert!(store.has(&big_hash, big_sz));
+
+        // 3. Live pack reload (simulating /cog-swap epoch bump)
+        let mut pack_v2 = pack_v1;
+        pack_v2.room.epoch = 2;
+        state
+            .update(Published {
+                pack: pack_v2,
+                files: file_map,
+                cache_dir,
+            })
+            .unwrap();
+        let got_v2 = fetch_pack(&code, Some(direct)).unwrap();
+        assert_eq!(got_v2.room.epoch, 2);
+
+        // 4. Auto-accept YAML upload (including filenames with spaces) + bad token rejection
+        let client_yaml = tmp.path().join("Dave - Factorio.yaml");
+        std::fs::write(&client_yaml, "name: Dave\ngame: Factorio\n").unwrap();
+        let saved_name = upload_yaml(&code, Some(direct), &client_yaml, None).unwrap();
+        assert_eq!(saved_name, "Dave - Factorio.yaml");
+        assert_eq!(
+            std::fs::read_to_string(players_dir.join("Dave - Factorio.yaml")).unwrap(),
+            "name: Dave\ngame: Factorio\n"
+        );
+
+        let bad_code = RoomCode {
+            endpoint_id: server.endpoint_id.clone(),
+            token: Some("wrongtoken".into()),
+        };
+        assert!(upload_yaml(&bad_code, Some(direct), &client_yaml, None).is_err());
+
+        server.shutdown().unwrap();
+    }
+}

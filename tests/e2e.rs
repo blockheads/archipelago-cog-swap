@@ -1,0 +1,194 @@
+//! End-to-end integration test driving the compiled `acs` CLI binary across host & client folders.
+use archipelago_cog_swap::{
+    ap_env::ApEnv,
+    host::HostSession,
+    peer::{PeerServer, RoomCode, SharedState, YamlInbox},
+};
+use serde_json::Value;
+use std::{fs, net::SocketAddr, process::Command};
+
+fn acs_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_acs")
+}
+
+#[test]
+fn e2e_cli_setup_join_push_yaml_status_and_disable() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Host Archipelago folder + session with a custom .apworld and per-slot patch
+    let host_ap = tmp.path().join("host_ap");
+    fs::create_dir_all(host_ap.join("custom_worlds")).unwrap();
+    fs::write(
+        host_ap.join("custom_worlds/my_game.apworld"),
+        b"host-apworld-v1",
+    )
+    .unwrap();
+
+    let session_dir = tmp.path().join("session");
+    let session = HostSession::open(&session_dir).unwrap();
+    fs::write(
+        session.patches_dir().join("AP_777_P1_Alice.apz3"),
+        b"alice-patch-v1",
+    )
+    .unwrap();
+    fs::write(
+        session.patches_dir().join("AP_777_P2_Bob.apz3"),
+        b"bob-patch-v1",
+    )
+    .unwrap();
+
+    let host_env = ApEnv::from_root(&host_ap, None).unwrap();
+    let published = session
+        .build_published(
+            &host_env,
+            None,
+            "E2E Multiworld",
+            "127.0.0.1:38281",
+            false,
+            false,
+        )
+        .unwrap();
+    let token = session.token().unwrap();
+    let shared = SharedState::new(
+        published,
+        Some(YamlInbox {
+            players_dir: session.players_dir(),
+            token: Some(token.clone()),
+            on_received: None,
+        }),
+    )
+    .unwrap();
+    let peer_server = PeerServer::start(
+        session.key().unwrap(),
+        shared,
+        Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        None,
+    )
+    .unwrap();
+    let direct_addr = peer_server.local_addrs[0].to_string();
+    let room_code = RoomCode::format(&peer_server.endpoint_id, Some(&token));
+
+    // Client Archipelago folder with a pre-existing conflicting .apworld that MUST survive disable!
+    let client_ap = tmp.path().join("client_ap");
+    let client_cfg = tmp.path().join("client_cfg");
+    let client_store = tmp.path().join("client_store");
+    fs::create_dir_all(client_ap.join("custom_worlds")).unwrap();
+    fs::write(
+        client_ap.join("custom_worlds/my_game.apworld"),
+        b"client-original-apworld",
+    )
+    .unwrap();
+
+    let run_cli = |args: &[&str]| -> Value {
+        let out = Command::new(acs_bin())
+            .env("ACS_CONFIG_DIR", &client_cfg)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "acs {:?} failed:\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. Setup client
+    run_cli(&[
+        "setup",
+        "--ap-root",
+        client_ap.to_str().unwrap(),
+        "--store",
+        client_store.to_str().unwrap(),
+        "--slot",
+        "Alice",
+    ]);
+
+    // 2. Join & sync (should pull my_game.apworld + ONLY Alice's patch, not Bob's!)
+    let joined = run_cli(&["join", &room_code, "--peer-address", &direct_addr]);
+    assert_eq!(joined["pack_name"], "E2E Multiworld");
+    assert_eq!(joined["epoch"], 1);
+    assert_eq!(
+        fs::read(client_ap.join("custom_worlds/my_game.apworld")).unwrap(),
+        b"host-apworld-v1"
+    );
+    assert!(client_ap.join("acs_patches/AP_777_P1_Alice.apz3").is_file());
+    assert!(!client_ap.join("acs_patches/AP_777_P2_Bob.apz3").exists());
+
+    // 3. Push YAML from client to host (auto-accepted into host's Players/)
+    let alice_yaml = tmp.path().join("alice.yaml");
+    fs::write(&alice_yaml, "name: Alice\ngame: Hollow Knight\n").unwrap();
+    let pushed = run_cli(&[
+        "push-yaml",
+        alice_yaml.to_str().unwrap(),
+        "--peer-address",
+        &direct_addr,
+    ]);
+    assert_eq!(pushed["uploaded"], "alice.yaml");
+    assert!(session.players_dir().join("alice.yaml").is_file());
+
+    // 4. Simulate host /cog-swap epoch bump: my_game.apworld updates, new_world.apworld added,
+    //    Alice's patch updates, and host republishes live over iroh!
+    fs::write(
+        host_ap.join("custom_worlds/my_game.apworld"),
+        b"host-apworld-v2",
+    )
+    .unwrap();
+    fs::write(
+        host_ap.join("custom_worlds/new_world.apworld"),
+        b"dave-world-v1",
+    )
+    .unwrap();
+    fs::write(
+        session.patches_dir().join("AP_777_P1_Alice.apz3"),
+        b"alice-patch-v2",
+    )
+    .unwrap();
+    fs::write(session.meta_path(), r#"{"epoch": 2}"#).unwrap();
+    let published_v2 = session
+        .build_published(
+            &host_env,
+            None,
+            "E2E Multiworld",
+            "127.0.0.1:38281",
+            false,
+            false,
+        )
+        .unwrap();
+    peer_server.state.update(published_v2).unwrap();
+
+    // Client re-runs `acs join` (in-place update, preserving original user backup!)
+    let rejoined = run_cli(&["join", "--peer-address", &direct_addr]);
+    assert_eq!(rejoined["epoch"], 2);
+    assert_eq!(
+        fs::read(client_ap.join("custom_worlds/my_game.apworld")).unwrap(),
+        b"host-apworld-v2"
+    );
+    assert_eq!(
+        fs::read(client_ap.join("custom_worlds/new_world.apworld")).unwrap(),
+        b"dave-world-v1"
+    );
+    assert_eq!(
+        fs::read(client_ap.join("acs_patches/AP_777_P1_Alice.apz3")).unwrap(),
+        b"alice-patch-v2"
+    );
+
+    // 5. Status reflects loaded epoch 2 state
+    let st = run_cli(&["status"]);
+    assert!(st["deploy_state"].as_str().unwrap().contains("epoch 2"));
+
+    // 6. Disable restores original client .apworld bit-for-bit and removes synced files
+    let dis = run_cli(&["disable"]);
+    assert_eq!(dis["restored"], 1);
+    assert_eq!(
+        fs::read(client_ap.join("custom_worlds/my_game.apworld")).unwrap(),
+        b"client-original-apworld"
+    );
+    assert!(!client_ap.join("custom_worlds/new_world.apworld").exists());
+    assert!(!client_ap.join("acs_patches/AP_777_P1_Alice.apz3").exists());
+
+    peer_server.shutdown().unwrap();
+}
