@@ -41,7 +41,7 @@ Go to the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swa
    * Double-click `acs` inside the folder you unzipped, then click **Host** at the top.
    * Make sure **Archipelago folder** points to your Archipelago folder (with Python installed).
 2. **Start your room**
-   * Type a **Room name**, keep **Tunnel** checked (no port forwarding needed), and click **Start hosting**.
+   * Click **Start hosting** (tunneling and port setup are automatic — no port forwarding needed).
    * Click **Copy room code** and send it to your friends.
 3. **Add players**
    * Drag & drop `.yaml` files onto the window (or click **Add .yaml...**).

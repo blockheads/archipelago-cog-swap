@@ -69,11 +69,8 @@ struct RunningHost {
     supervisor: Arc<Mutex<Option<ServerSupervisor>>>,
     server_logs: Option<LogHandle>,
     pack_name: String,
-    server_address: String,
     port: u16,
     password: Option<String>,
-    no_server: bool,
-    tunnel_enabled: bool,
 }
 
 struct App {
@@ -98,11 +95,8 @@ struct App {
     // Host
     session_dir_str: String,
     pack_name_str: String,
-    server_addr_str: String,
     server_port_str: String,
     server_pw_str: String,
-    no_server: bool,
-    use_tunnel: bool,
     staged_yamls: Vec<StagedYaml>,
     removed_yamls: Vec<StagedYaml>,
     host_pack: Option<Pack>,
@@ -233,12 +227,9 @@ impl App {
             watching: false,
             watch_stop: Arc::new(AtomicBool::new(false)),
             session_dir_str: default_session.to_string_lossy().into_owned(),
-            pack_name_str: "Our Archipelago".into(),
-            server_addr_str: "127.0.0.1:38281".into(),
-            server_port_str: "38281".into(),
+            pack_name_str: String::new(),
+            server_port_str: String::new(),
             server_pw_str: String::new(),
-            no_server: false,
-            use_tunnel: true,
             staged_yamls: vec![],
             removed_yamls: vec![],
             host_pack: None,
@@ -662,18 +653,19 @@ impl App {
             }
         };
         let engine = self.resolved_engine(&ap_env).ok();
-        let port = self.server_port_str.trim().parse::<u16>().unwrap_or(38281);
+        let port = pick_host_port(&self.server_port_str);
+        let server_address = format!("127.0.0.1:{port}");
+        let pack_name = self.resolved_pack_name();
         let password =
             (!self.server_pw_str.trim().is_empty()).then(|| self.server_pw_str.trim().to_owned());
-        let tunnel_enabled = !self.no_server && self.use_tunnel;
 
         let published = match session.build_published(
             &ap_env,
             engine.as_ref(),
-            self.pack_name_str.trim(),
-            self.server_addr_str.trim(),
+            &pack_name,
+            &server_address,
             password.is_some(),
-            tunnel_enabled,
+            true,
             true,
         ) {
             Ok(p) => p,
@@ -715,12 +707,10 @@ impl App {
                 return;
             }
         };
-        if tunnel_enabled {
-            shared.set_tunnel_target(Some((
-                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                Some(token.clone()),
-            )));
-        }
+        shared.set_tunnel_target(Some((
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Some(token.clone()),
+        )));
         let peer_server = match PeerServer::start(key, shared, None, None) {
             Ok(p) => p,
             Err(e) => {
@@ -732,7 +722,7 @@ impl App {
 
         let mut supervisor_opt = None;
         let mut server_logs = None;
-        if !self.no_server && session.multidata_path().is_file() {
+        if session.multidata_path().is_file() {
             if let Ok(cmd) = ap_env.require_server_cmd() {
                 let mut sup = ServerSupervisor::new(
                     ServerConfig {
@@ -760,15 +750,25 @@ impl App {
             peer_server,
             supervisor: Arc::new(Mutex::new(supervisor_opt)),
             server_logs,
-            pack_name: self.pack_name_str.trim().to_owned(),
-            server_address: self.server_addr_str.trim().to_owned(),
+            pack_name,
             port,
             password,
-            no_server: self.no_server,
-            tunnel_enabled,
         });
         self.refresh_host_roster();
         self.set_ok("Hosting started.");
+    }
+
+    fn resolved_pack_name(&self) -> String {
+        let custom = self.pack_name_str.trim();
+        if !custom.is_empty() {
+            return custom.to_owned();
+        }
+        PathBuf::from(self.session_dir_str.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Archipelago")
+            .to_owned()
     }
 
     fn stop_host(&mut self) {
@@ -832,11 +832,8 @@ impl App {
                 rh.peer_server.state.clone(),
                 rh.supervisor.clone(),
                 rh.pack_name.clone(),
-                rh.server_address.clone(),
                 rh.port,
                 rh.password.clone(),
-                rh.no_server,
-                rh.tunnel_enabled,
             )
         });
 
@@ -857,36 +854,35 @@ impl App {
                 let gen = session.generate(&ap_env, &engine, None)?;
                 let mut pack_out = None;
                 let mut logs_out = None;
-                if let Some((shared, sup_arc, pname, addr, port, pw, no_srv, tun_en)) = host_ctx {
+                if let Some((shared, sup_arc, pname, port, pw)) = host_ctx {
+                    let addr = format!("127.0.0.1:{port}");
                     if let Ok(pub_new) = session.build_published(
                         &ap_env,
                         Some(&engine),
                         &pname,
                         &addr,
                         pw.is_some(),
-                        tun_en,
+                        true,
                         true,
                     ) {
                         pack_out = Some(Box::new(pub_new.pack.clone()));
                         let _ = shared.update(pub_new);
                     }
-                    if !no_srv {
-                        if let Ok(cmd) = ap_env.require_server_cmd() {
-                            let mut sup = ServerSupervisor::new(
-                                ServerConfig {
-                                    cmd: cmd.clone(),
-                                    multidata: session.multidata_path(),
-                                    port,
-                                    password: pw,
-                                    bind_host: None,
-                                },
-                                None,
-                            );
-                            if sup.start().is_ok() {
-                                logs_out = Some(sup.logs_handle());
-                                if let Ok(mut guard) = sup_arc.lock() {
-                                    *guard = Some(sup);
-                                }
+                    if let Ok(cmd) = ap_env.require_server_cmd() {
+                        let mut sup = ServerSupervisor::new(
+                            ServerConfig {
+                                cmd: cmd.clone(),
+                                multidata: session.multidata_path(),
+                                port,
+                                password: pw,
+                                bind_host: None,
+                            },
+                            None,
+                        );
+                        if sup.start().is_ok() {
+                            logs_out = Some(sup.logs_handle());
+                            if let Ok(mut guard) = sup_arc.lock() {
+                                *guard = Some(sup);
                             }
                         }
                     }
@@ -941,11 +937,8 @@ impl App {
                 rh.peer_server.state.clone(),
                 rh.supervisor.clone(),
                 rh.pack_name.clone(),
-                rh.server_address.clone(),
                 rh.port,
                 rh.password.clone(),
-                rh.no_server,
-                rh.tunnel_enabled,
             )
         });
 
@@ -976,40 +969,37 @@ impl App {
                         let mut pack_out = None;
                         let mut logs_out = None;
                         if !dry_run {
-                            if let Some((shared, sup_arc, pname, addr, port, pw, no_srv, tun_en)) =
-                                host_ctx
-                            {
+                            if let Some((shared, sup_arc, pname, port, pw)) = host_ctx {
+                                let addr = format!("127.0.0.1:{port}");
                                 if let Ok(pub_new) = session.build_published(
                                     &ap_env,
                                     Some(&engine),
                                     &pname,
                                     &addr,
                                     pw.is_some(),
-                                    tun_en,
+                                    true,
                                     true,
                                 ) {
                                     pack_out = Some(Box::new(pub_new.pack.clone()));
                                     let _ = shared.update(pub_new);
                                 }
-                                if !no_srv {
-                                    if let Ok(mut guard) = sup_arc.lock() {
-                                        if let Some(sup) = guard.as_mut() {
-                                            let _ = sup.restart_with(&session.multidata_path());
-                                        } else if let Ok(cmd) = ap_env.require_server_cmd() {
-                                            let mut sup = ServerSupervisor::new(
-                                                ServerConfig {
-                                                    cmd: cmd.clone(),
-                                                    multidata: session.multidata_path(),
-                                                    port,
-                                                    password: pw,
-                                                    bind_host: None,
-                                                },
-                                                None,
-                                            );
-                                            if sup.start().is_ok() {
-                                                logs_out = Some(sup.logs_handle());
-                                                *guard = Some(sup);
-                                            }
+                                if let Ok(mut guard) = sup_arc.lock() {
+                                    if let Some(sup) = guard.as_mut() {
+                                        let _ = sup.restart_with(&session.multidata_path());
+                                    } else if let Ok(cmd) = ap_env.require_server_cmd() {
+                                        let mut sup = ServerSupervisor::new(
+                                            ServerConfig {
+                                                cmd: cmd.clone(),
+                                                multidata: session.multidata_path(),
+                                                port,
+                                                password: pw,
+                                                bind_host: None,
+                                            },
+                                            None,
+                                        );
+                                        if sup.start().is_ok() {
+                                            logs_out = Some(sup.logs_handle());
+                                            *guard = Some(sup);
                                         }
                                     }
                                 }
@@ -1356,48 +1346,6 @@ impl App {
                     }
                 });
                 ui.end_row();
-                ui.label("Python");
-                ui.add(wide(&mut self.python_str).hint_text("auto-detected"));
-                ui.end_row();
-                ui.label("Engine folder");
-                ui.add(wide(&mut self.engine_str));
-                ui.end_row();
-                ui.label("Room name");
-                ui.horizontal(|ui| {
-                    ui.add_enabled(
-                        !hosting,
-                        egui::TextEdit::singleline(&mut self.pack_name_str).desired_width(180.0),
-                    );
-                    ui.add_enabled(
-                        !hosting,
-                        egui::Checkbox::new(&mut self.use_tunnel, "Tunnel (no port forwarding)"),
-                    );
-                    ui.add_enabled(
-                        !hosting,
-                        egui::Checkbox::new(&mut self.no_server, "Sync only"),
-                    );
-                });
-                ui.end_row();
-                ui.label("Port / password");
-                ui.horizontal(|ui| {
-                    ui.add_enabled(
-                        !hosting,
-                        egui::TextEdit::singleline(&mut self.server_port_str).desired_width(56.0),
-                    );
-                    ui.add_enabled(
-                        !hosting,
-                        egui::TextEdit::singleline(&mut self.server_pw_str)
-                            .desired_width(110.0)
-                            .hint_text("password"),
-                    );
-                    ui.label("Direct");
-                    ui.add_enabled(
-                        !hosting,
-                        egui::TextEdit::singleline(&mut self.server_addr_str)
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-                ui.end_row();
             });
 
         ui.add_space(4.0);
@@ -1439,6 +1387,45 @@ impl App {
                 }
             });
         }
+
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Advanced")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new("host_advanced")
+                    .num_columns(2)
+                    .spacing([8.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label("Room name");
+                        ui.add_enabled(
+                            !hosting,
+                            wide(&mut self.pack_name_str).hint_text("auto (session folder name)"),
+                        );
+                        ui.end_row();
+                        ui.label("Port / password");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(
+                                !hosting,
+                                egui::TextEdit::singleline(&mut self.server_port_str)
+                                    .desired_width(100.0)
+                                    .hint_text("auto (38281)"),
+                            );
+                            ui.add_enabled(
+                                !hosting,
+                                egui::TextEdit::singleline(&mut self.server_pw_str)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("password (optional)"),
+                            );
+                        });
+                        ui.end_row();
+                        ui.label("Python");
+                        ui.add(wide(&mut self.python_str).hint_text("auto-detected"));
+                        ui.end_row();
+                        ui.label("Engine folder");
+                        ui.add(wide(&mut self.engine_str).hint_text("auto-detected"));
+                        ui.end_row();
+                    });
+            });
 
         ui.add_space(6.0);
 
@@ -1574,13 +1561,14 @@ impl App {
                 if let (Ok(ap_env), Some(rh)) = (self.resolved_ap_env(), self.running_host.as_ref())
                 {
                     let eng = self.resolved_engine(&ap_env).ok();
+                    let addr = format!("127.0.0.1:{}", rh.port);
                     match rh.session.build_published(
                         &ap_env,
                         eng.as_ref(),
                         &rh.pack_name,
-                        &rh.server_address,
+                        &addr,
                         rh.password.is_some(),
-                        rh.tunnel_enabled,
+                        true,
                         true,
                     ) {
                         Ok(p) => {
@@ -1632,6 +1620,23 @@ impl App {
     }
 }
 
+/// Picks a local port for `MultiServer`: uses `custom` if specified, otherwise prefers
+/// Archipelago's default `38281` and falls back to any free local port if `38281` is busy.
+fn pick_host_port(custom: &str) -> u16 {
+    if let Ok(p) = custom.trim().parse::<u16>() {
+        if p != 0 {
+            return p;
+        }
+    }
+    if std::net::TcpListener::bind(("127.0.0.1", 38281)).is_ok() {
+        return 38281;
+    }
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(38281)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1639,5 +1644,11 @@ mod tests {
         assert!(super::prefers_x11(true, true));
         assert!(super::prefers_x11(true, false));
         assert!(!super::prefers_x11(false, true));
+    }
+
+    #[test]
+    fn pick_host_port_respects_custom_and_auto() {
+        assert_eq!(super::pick_host_port("40000"), 40000);
+        assert_ne!(super::pick_host_port(""), 0);
     }
 }
