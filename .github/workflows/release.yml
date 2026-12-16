@@ -24,11 +24,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: cargo build --profile dist --locked --target ${{ matrix.target }}
       - shell: bash
         run: |
           mkdir -p out stage
-          src="target/${{ matrix.target }}/release/acs"
+          src="target/${{ matrix.target }}/dist/acs"
           [[ "${{ matrix.target }}" == *windows* ]] && src="$src.exe"
           cp "$src" "out/${{ matrix.bin }}"
           "./out/${{ matrix.bin }}" --version

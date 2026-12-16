@@ -204,7 +204,7 @@ impl App {
             .map(|d| d.join("acs_session"))
             .unwrap_or_else(|_| PathBuf::from("acs_session"));
 
-        let mut app = Self {
+        Self {
             mode: Mode::Play,
             room_code_input: settings.last_code.clone().unwrap_or_default(),
             slot_str: settings.slot_name.clone().unwrap_or_default(),
@@ -242,9 +242,7 @@ impl App {
             logs: VecDeque::with_capacity(200),
             tx,
             rx,
-        };
-        app.refresh_host_roster();
-        app
+        }
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {
@@ -396,19 +394,6 @@ impl App {
             self.removed_yamls = sess.list_removed_yamls().unwrap_or_default();
             if let Some(rh) = &self.running_host {
                 self.host_pack = Some(rh.peer_server.state.current_pack());
-            } else if let Ok(ap_env) = self.resolved_ap_env() {
-                let engine = self.resolved_engine(&ap_env).ok();
-                if let Ok(pub_pack) = sess.build_published(
-                    &ap_env,
-                    engine.as_ref(),
-                    self.pack_name_str.trim(),
-                    self.server_addr_str.trim(),
-                    !self.server_pw_str.trim().is_empty(),
-                    !self.no_server && self.use_tunnel,
-                    false,
-                ) {
-                    self.host_pack = Some(pub_pack.pack);
-                }
             }
         }
     }
@@ -1066,12 +1051,6 @@ impl eframe::App for App {
                                     ui.label("Cache folder");
                                     ui.add(wide(&mut self.store_str));
                                     ui.end_row();
-                                    ui.label("Python (host)");
-                                    ui.add(wide(&mut self.python_str).hint_text("auto-detected"));
-                                    ui.end_row();
-                                    ui.label("Engine folder (host)");
-                                    ui.add(wide(&mut self.engine_str));
-                                    ui.end_row();
                                     ui.label("Speed limit");
                                     ui.add(
                                         egui::DragValue::new(&mut self.speed_limit)
@@ -1334,6 +1313,12 @@ impl App {
                                 );
                                 ui.checkbox(&mut self.no_server, "Sync only");
                             });
+                            ui.end_row();
+                            ui.label("Python");
+                            ui.add(wide(&mut self.python_str).hint_text("auto-detected"));
+                            ui.end_row();
+                            ui.label("Engine folder");
+                            ui.add(wide(&mut self.engine_str));
                             ui.end_row();
                         });
                 });
