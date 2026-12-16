@@ -1,80 +1,86 @@
 # Archipelago Cog Swap (`acs`)
 
-A hybrid Rust + host-only Python wrapper around any generic **Archipelago** (or **MultiworldGG**) installation:
+A dead-simple wrapper around any **Archipelago** or **MultiworldGG** installation:
 
-1. **Zero-Friction Host-to-Client Sync & Zero Port Forwarding (`iroh` P2P):** One person clicks **Start Hosting** and shares a single room code. Friends paste that code to automatically sync the host's exact `custom_worlds/*.apworld` files & per-slot patches, push their `.yaml` via drag-and-drop, **and connect straight to the host's `MultiServer` at `localhost:38281` over an automatic `iroh` tunnel** — no router port-forwarding or IP hunting required.
-2. **`/cog-swap` Mid-Seed Rebalancing:** Add players, remove departing players, or let players swap games **mid-multiworld** without losing anyone's progress. Continuing players keep their `checked_locations`, `slot_data`, `seed_name`, and prefix-identical `received_items`; all remaining unreceived items (including items formerly sitting inside a departed player's world) are logically rebalanced across the active players' remaining unchecked locations.
+1. **Zero-Friction Sync & Zero Port Forwarding:** One person clicks **Start Hosting** and shares a single Room Code. Friends paste that code to auto-sync the host's `.apworld` files & patches, drop their `.yaml` right onto the window, and connect to `localhost:38281` over an automatic `iroh` P2P tunnel (no router port-forwarding needed).
+2. **`/cog-swap` Mid-Seed Rebalancing:** Add players, remove players, or swap games **mid-run** while everyone else keeps 100% of their progress (`checked_locations`, `slot_data`, `seed_name`, and `received_items`).
+
+---
 
 ## Download
 
-Grab the latest release from [GitHub Releases](https://github.com/blockheads/archipelago-cog-swap/releases/latest):
-* **Players (no Python required — download & double-click):** `acs-windows-x86_64.exe` (Windows) or `acs-linux-x86_64` (Linux)
-* **Hosts (includes `engine/` for `/cog-swap`):** `acs-host-windows-x86_64.zip` (Windows) or `acs-host-linux-x86_64.tar.gz` (Linux)
+Grab the latest release from [**GitHub Releases (v0.2.0)**](https://github.com/blockheads/archipelago-cog-swap/releases/latest):
+
+* **Playing with a host (no Python needed):**
+  * **Windows:** `acs-windows-x86_64.exe`
+  * **Linux:** `acs-linux-x86_64`
+* **Hosting a session (includes the `engine/` `/cog-swap` rebalancer):**
+  * **Windows:** `acs-host-windows-x86_64.zip` (unzip anywhere)
+  * **Linux:** `acs-host-linux-x86_64.tar.gz` (extract anywhere)
 
 ---
 
-## Architecture
+## How to Use the GUI
 
-* **Single Native Binary (`acs` — Rust CLI + `eframe`/`egui` GUI):**
-  * **Clients need zero Python installed.**
-  * P2P transfers over `iroh` (NAT traversal + relay fallback, BLAKE3 verified, zstd compressed).
-  * Crash-safe journaled `join`/`enable`, live in-place updates on `/cog-swap` epoch bumps, and `disable` to restore original Archipelago files.
-  * Supervises your existing Archipelago `MultiServer` unmodified (or runs `--no-server` for sync-only).
-* **Host-Only Python Engine (`engine/acs_engine`):**
-  * Runs inside the host's Archipelago Python environment so `.apworld` logic rules, `MultiWorld`, `Fill.distribute_items_restrictive`, `.archipelago`, and `.apsave` are handled natively.
+### For Players (Friends Joining a Host)
+1. **Open `acs`:**
+   * **Windows:** Double-click `acs-windows-x86_64.exe`.
+   * **Linux:** Make it executable once (`chmod +x acs-linux-x86_64`), then double-click it or run `./acs-linux-x86_64`.
+2. **First run only (if not auto-detected):** If **Setup (Required!)** is open at the top, click **Browse...** and pick your Archipelago / MultiworldGG folder, then click **Save Setup**.
+3. **Send your `.yaml` (if joining or switching games):**
+   * Paste the **Room Code** your host gave you.
+   * **Drag & drop your `.yaml` file anywhere onto the window** (or click **Pick .yaml File...**). It uploads to the host automatically.
+4. **Sync & Play:**
+   * Click the big green **Sync & Play** button.
+   * `acs` downloads the host's `.apworld`s + your slot patch, enables background **Auto-Sync** (for future Cog-Swaps), and opens a local tunnel (`TUNNELED ✓`).
+   * Click **Copy Address** (usually `localhost:38281`) and **Launch Archipelago**, then connect your game client to that address! *(Click **Open Patches** if your game uses a ROM patch file.)*
+5. **When you're done playing:** Click **Restore My Archipelago** to put your original `custom_worlds/` folder back exactly as it was.
 
 ---
 
-## Quickstart
+### For the Host
+> **Host requirement:** Point Setup at a Python-capable Archipelago/MultiworldGG installation (so `/cog-swap` can load `.apworld` logic) and run `acs` from the unzipped `acs-host-*` bundle (with `engine/` next to the binary).
 
-### Build
-```bash
-cargo build --release   # target/release/acs
-```
+1. **Open `acs`** (double-click `acs.exe` / `./acs`) and click the **Host** button at the top.
+2. **Start Hosting:**
+   * Give your room a name (keep **Auto-tunnel (no port forwarding)** checked so nobody has to touch router settings).
+   * Click **Start Hosting**, then click **Copy Code for Friends** and paste it in Discord.
+3. **Collect Players:**
+   * **Drag & drop `.yaml` files onto the window** (or click **+ Add .yaml...**), and/or let friends drag their `.yaml` files onto their own `acs` window — they appear in your **Players** list automatically.
+4. **Start the Multiworld:**
+   * Click **Generate World & Play**. `acs` generates the seed, starts Archipelago `MultiServer`, and publishes the room to friends.
+5. **Add, Remove, or Swap Players Mid-Game (`Cog-Swap`):**
+   * **Someone joins or switches games:** They drop their new `.yaml` onto their window (shows a green **`JOINING`** or amber **`SWAPPING`** badge in your list).
+   * **Someone leaves:** Click **Remove** next to their name (shows a red **`LEAVING`** badge, with a 1-click **Undo**).
+   * Click **Cog-Swap** (or **Preview (Dry-Run)** first). `acs` automatically saves `MultiServer`, rebalances all remaining checks across active players while preserving everyone's progress, restarts `MultiServer`, and auto-syncs friends to the new epoch!
 
-### 1. Setup (Host & Players)
+---
+
+<details>
+<summary><strong>CLI Reference & Building from Source</strong></summary>
+
+### CLI Commands
 ```bash
+# Configure paths
 acs setup --ap-root /path/to/Archipelago
-```
-Or launch the desktop window with `acs gui` (or double-click the binary).
 
-### 2. Host a Session
-Place initial `.yaml` files in `acs_session/Players/` (or let friends push them via `acs push-yaml`):
-```bash
+# Host (with automatic iroh tunnel + MultiServer supervision)
 acs generate acs_session
-acs host acs_session --name "Friday Multiworld" --address your-host.example.com:38281 --port 38281
-```
-Share the printed **Room Code** (`<endpoint_id>:<token>`) with friends.
+acs host acs_session --name "Friday Multiworld"
 
-Inside the host console, all normal Archipelago `MultiServer` commands (`/players`, `/send`, `/hint`, etc.) work as usual, plus:
-* `/roster` — View active players, check counts, and staged `Players/*.yaml` files.
-* `/remove <player>` — Move a departing player's YAML to `Players/_removed/`.
-* `/cog-swap --dry-run` — Preview a rebalance before applying it.
-* `/cog-swap` — Save & pause `MultiServer`, rebalance `.archipelago` + migrate `.apsave`, republish the new epoch over P2P, and restart `MultiServer` on the same port.
-* `/sync-refresh` — Republish `custom_worlds/` & patches live.
-
-### 3. Join as a Player (No Python Needed)
-```bash
-# Push your YAML to the host (auto-accepted into host's Players/)
+# Player
 acs push-yaml my_game.yaml <ROOM_CODE>
-
-# Sync host's .apworlds + your slot patch (add --watch to auto-sync after /cog-swap)
 acs join <ROOM_CODE> --slot Alice --watch
-
-# Restore your original Archipelago folder when done
 acs disable
 ```
 
----
-
-## Verification & Tests
-
+### Build & Test from Source
 ```bash
-# Rust unit & integration tests (P2P sync, reversible deploy, Rust<->Python IPC, MultiServer supervisor)
+cargo build --release
 cargo test
-
-# Python /cog-swap engine tests (state round-trip, cardinality balancing, leave/join/swap & Sphere-0 unblocking)
 PYTHONPATH=engine pytest engine/tests/ -v
 ```
+
+</details>
 
 GPL-3.0-or-later.
