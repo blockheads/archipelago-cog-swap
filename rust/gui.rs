@@ -1032,9 +1032,10 @@ impl eframe::App for App {
                         .show(ui, |ui| {
                             ui.label("Archipelago folder");
                             ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 108.0).max(120.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.ap_root_str)
-                                        .desired_width(ui.available_width() - 150.0)
+                                        .desired_width(w)
                                         .hint_text("folder containing custom_worlds"),
                                 );
                                 if ui.button("Browse").clicked() {
@@ -1109,7 +1110,19 @@ impl eframe::App for App {
             }
 
             ui.add_space(4.0);
-            ui.label(&self.status);
+            let shown_status = match self.mode {
+                Mode::Play => self.status.as_str(),
+                Mode::Host => {
+                    if self.running_host.is_some() {
+                        "Hosting live — friends can sync and send .yaml files."
+                    } else if self.status == "Not synced." {
+                        "Not hosting yet."
+                    } else {
+                        self.status.as_str()
+                    }
+                }
+            };
+            ui.label(shown_status);
             if let Some(err) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, err);
             }
@@ -1121,6 +1134,13 @@ impl eframe::App for App {
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if self.logs.is_empty() && self.error.is_none() {
+                        let hint = match self.mode {
+                            Mode::Play => "Paste your host's room code and click Sync, or drop a .yaml file onto this window.",
+                            Mode::Host => "Click Start hosting to get a room code, add .yaml files, then click Generate world (or Cog-Swap).",
+                        };
+                        ui.weak(hint);
+                    }
                     for line in &self.logs {
                         ui.monospace(line);
                     }
@@ -1285,9 +1305,10 @@ impl App {
                         .show(ui, |ui| {
                             ui.label("Session folder");
                             ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 68.0).max(120.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.session_dir_str)
-                                        .desired_width(ui.available_width() - 75.0),
+                                        .desired_width(w),
                                 );
                                 if ui.button("Browse").clicked() {
                                     if let Some(d) = rfd::FileDialog::new().pick_folder() {
@@ -1361,40 +1382,48 @@ impl App {
 
         egui::ScrollArea::vertical()
             .id_salt("host_roster")
-            .max_height(130.0)
+            .max_height(140.0)
             .show(ui, |ui| {
                 if self.staged_yamls.is_empty() && active_map.is_empty() {
                     ui.weak("No player YAMLs yet.");
-                }
-                for s in &self.staged_yamls {
-                    let key = fold(&s.name);
-                    let note = match active_map.get(&key) {
-                        None if has_seed => "joining".to_owned(),
-                        Some(a) if a.game != s.game => format!("swap from {}", a.game),
-                        Some(a) => format!("{}/{}", a.checks_done, a.checks_total),
-                        None => "ready".to_owned(),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(&s.name);
-                        ui.weak("—");
-                        ui.label(&s.game);
-                        ui.weak(format!("[{note}]"));
-                        if ui.small_button("Remove").clicked() {
-                            to_remove = Some(s.name.clone());
-                        }
-                    });
-                }
-                for (k, a) in &active_map {
-                    if !staged_map.contains_key(k) {
-                        ui.horizontal(|ui| {
-                            ui.weak(format!("{} — {} [leaving]", a.name, a.game));
-                            if self.removed_yamls.iter().any(|r| fold(&r.name) == *k)
-                                && ui.small_button("Undo").clicked()
-                            {
-                                to_restore = Some(a.name.clone());
+                } else {
+                    egui::Grid::new("host_roster_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .spacing([14.0, 4.0])
+                        .show(ui, |ui| {
+                            for s in &self.staged_yamls {
+                                let key = fold(&s.name);
+                                let note = match active_map.get(&key) {
+                                    None if has_seed => "joining".to_owned(),
+                                    Some(a) if a.game != s.game => format!("swap from {}", a.game),
+                                    Some(a) => format!("{}/{}", a.checks_done, a.checks_total),
+                                    None => "ready".to_owned(),
+                                };
+                                ui.label(&s.name);
+                                ui.label(&s.game);
+                                ui.weak(note);
+                                if ui.small_button("Remove").clicked() {
+                                    to_remove = Some(s.name.clone());
+                                }
+                                ui.end_row();
+                            }
+                            for (k, a) in &active_map {
+                                if !staged_map.contains_key(k) {
+                                    ui.weak(&a.name);
+                                    ui.weak(&a.game);
+                                    ui.weak("leaving");
+                                    if self.removed_yamls.iter().any(|r| fold(&r.name) == *k) {
+                                        if ui.small_button("Undo").clicked() {
+                                            to_restore = Some(a.name.clone());
+                                        }
+                                    } else {
+                                        ui.label("");
+                                    }
+                                    ui.end_row();
+                                }
                             }
                         });
-                    }
                 }
             });
 
