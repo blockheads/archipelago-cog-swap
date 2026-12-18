@@ -27,6 +27,12 @@ From the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap
 5. Click **Generate world**. Your server starts locally and friends auto-sync.
 6. **Mid-run join / leave / game swap:** Have new or swapping players drop their `.yaml`, click **Remove** on anyone leaving, and click **Cog-Swap**. Everyone keeps their progress and reconnects to `localhost:38281`.
 
+### Hosting a game you already generated
+
+Have an `AP_*.zip` you generated with Archipelago itself, maybe already partly played? Click **Start hosting**, then **Import game** and pick the `.zip` (or `.archipelago`). acs copies it and the `.apsave` next to it into the session (your originals aren't touched), restarts the server and everyone keeps their slot, checks and items. Cog-Swap then works as usual. acs needs each player's original `.yaml` (same name and game): it looks in the game's folder, a `Players` folder beside it and your Archipelago `Players` folder, or you can drop them onto the window first. CLI: `acs import AP_123.zip my_session`.
+
+**Existing Archipelago install:** source checkouts (run with their own Python / venv) and frozen releases both work; acs runs their generator and server as-is and only adds `custom_worlds` files it can Restore.
+
 ## Examples
 
 ### Minecraft (Host) + Yu-Gi-Oh! Forbidden Memories (Friend)

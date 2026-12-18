@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .ap_loader import ArchipelagoEnv
-from .rebalance import generate_initial_seed, run_cog_swap
+from .rebalance import generate_initial_seed, import_existing_game, run_cog_swap
 from .state import inspect_session
 
 
@@ -40,6 +40,17 @@ def _cmd_cog_swap(args: argparse.Namespace) -> dict:
         meta_path=Path(args.meta),
         dry_run=args.dry_run,
         seed=args.seed,
+    )
+
+
+def _cmd_import(args: argparse.Namespace) -> dict:
+    return import_existing_game(
+        game_path=Path(args.game),
+        save_path=Path(args.save) if args.save else None,
+        yaml_dirs=[Path(d) for d in args.yaml_dir],
+        players_dir=Path(args.players_dir),
+        out_dir=Path(args.out_dir),
+        meta_path=Path(args.meta),
     )
 
 
@@ -85,6 +96,15 @@ def main(argv: list[str] | None = None) -> int:
     p_swap.add_argument("--dry-run", action="store_true")
     p_swap.add_argument("--seed", type=int, default=None)
     p_swap.set_defaults(func=_cmd_cog_swap)
+
+    p_imp = sub.add_parser("import")
+    p_imp.add_argument("--game", required=True)
+    p_imp.add_argument("--save", default=None)
+    p_imp.add_argument("--yaml-dir", action="append", default=[])
+    p_imp.add_argument("--players-dir", required=True)
+    p_imp.add_argument("--out-dir", required=True)
+    p_imp.add_argument("--meta", required=True)
+    p_imp.set_defaults(func=_cmd_import)
 
     p_tpl = sub.add_parser("templates")
     p_tpl.add_argument("--ap-root", required=True)
