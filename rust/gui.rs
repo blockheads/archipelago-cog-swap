@@ -36,6 +36,7 @@ enum PickKind {
     StoreFolder,
     SessionFolder,
     ClientYaml,
+    ImportGame,
 }
 
 enum UiMsg {
@@ -308,10 +309,13 @@ impl App {
                     _ => {}
                 },
                 UiMsg::PickedFiles(kind, paths) => {
-                    if let PickKind::ClientYaml = kind {
-                        if let Some(first) = paths.into_iter().next() {
-                            self.upload_yaml_file(ctx, first);
+                    let first = paths.into_iter().next();
+                    match (kind, first) {
+                        (PickKind::ClientYaml, Some(p)) => self.upload_yaml_file(ctx, p),
+                        (PickKind::ImportGame, Some(p)) => {
+                            self.run_host_generate_async(ctx, Some(p))
                         }
+                        _ => {}
                     }
                 }
                 UiMsg::YamlUploaded(name) => {
@@ -413,6 +417,18 @@ impl App {
 
     /// Opens an OS YAML file picker inside a Tokio runtime on a background thread.
     fn pick_yaml_async(&self, ctx: &egui::Context, kind: PickKind, title: &'static str) {
+        self.pick_file_async(ctx, kind, title, "Archipelago YAML", &["yaml", "yml"]);
+    }
+
+    /// Opens an OS file picker (one file, given filter) inside a Tokio runtime on a background thread.
+    fn pick_file_async(
+        &self,
+        ctx: &egui::Context,
+        kind: PickKind,
+        title: &'static str,
+        filter_name: &'static str,
+        exts: &'static [&'static str],
+    ) {
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
@@ -427,7 +443,7 @@ impl App {
             let picked: Vec<PathBuf> = rt.block_on(async move {
                 rfd::AsyncFileDialog::new()
                     .set_title(title)
-                    .add_filter("Archipelago YAML", &["yaml", "yml"])
+                    .add_filter(filter_name, exts)
                     .pick_file()
                     .await
                     .map(|h| vec![h.path().to_path_buf()])
@@ -886,7 +902,9 @@ impl App {
         }
     }
 
-    fn run_host_generate_async(&mut self, ctx: &egui::Context) {
+    /// Generates a new world from `Players/`, or with `import` set, imports an existing game
+    /// (AP_*.zip / .archipelago + its .apsave) generated outside acs. Restarts the server either way.
+    fn run_host_generate_async(&mut self, ctx: &egui::Context, import: Option<PathBuf>) {
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
             Err(e) => {
@@ -919,7 +937,11 @@ impl App {
             )
         });
 
-        self.busy = Some("Generating world...".into());
+        self.busy = Some(if import.is_some() {
+            "Importing game...".into()
+        } else {
+            "Generating world...".into()
+        });
         self.error = None;
         let tx = self.tx.clone();
         let repaint = ctx.clone();
@@ -933,7 +955,15 @@ impl App {
                         }
                     }
                 }
-                let gen = session.generate(&ap_env, &engine, None)?;
+                let gen = match &import {
+                    Some(game) => session.import_game(&ap_env, &engine, game, None)?,
+                    None => session.generate(&ap_env, &engine, None)?,
+                };
+                let verb = if import.is_some() {
+                    "Imported game"
+                } else {
+                    "Generated world"
+                };
                 let mut pack_out = None;
                 let mut logs_out = None;
                 if let Some((shared, sup_arc, pname, port, pw)) = host_ctx {
@@ -970,7 +1000,7 @@ impl App {
                     }
                 }
                 Ok((
-                    format!("Generated world ({} players).", gen.players.len()),
+                    format!("{verb} ({} players).", gen.players.len()),
                     pack_out,
                     logs_out,
                 ))
@@ -1665,7 +1695,23 @@ impl App {
                     .add_enabled(idle && has_players, egui::Button::new("Generate world"))
                     .clicked()
                 {
-                    self.run_host_generate_async(ctx);
+                    self.run_host_generate_async(ctx, None);
+                }
+                if ui
+                    .add_enabled(idle, egui::Button::new("Import game"))
+                    .on_hover_text(
+                        "Host a game generated outside acs: pick its AP_*.zip or .archipelago. \
+                         Its .apsave next to it keeps everyone's progress. Originals aren't changed.",
+                    )
+                    .clicked()
+                {
+                    self.pick_file_async(
+                        ctx,
+                        PickKind::ImportGame,
+                        "Choose an existing game (AP_*.zip or .archipelago)",
+                        "Archipelago game",
+                        &["zip", "archipelago"],
+                    );
                 }
             } else {
                 if ui

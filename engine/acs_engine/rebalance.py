@@ -12,7 +12,9 @@ import copy
 import random
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
@@ -667,8 +669,13 @@ def rebalance_abstract_worlds(
 # ---------------------------------------------------------------------------
 
 
-def _find_generator_binary(ap_root: Path) -> Path | None:
-    """Locates a frozen Archipelago / MultiworldGG generator executable inside `ap_root`."""
+def _find_generator_cmd(ap_root: Path) -> list[str] | None:
+    """Returns the command that runs Archipelago's generator for `ap_root`.
+
+    Frozen installs ship a generator binary; source checkouts run `Generate.py` with this
+    interpreter (the Archipelago Python acs was started with). Both are driven the same way,
+    through their stable command line, rather than Archipelago's internal Python API.
+    """
     for name in (
         "MultiworldGGGenerate.exe",
         "MultiworldGGGenerate",
@@ -677,23 +684,27 @@ def _find_generator_binary(ap_root: Path) -> Path | None:
     ):
         cand = ap_root / name
         if cand.is_file():
-            return cand
+            return [str(cand)]
+    script = ap_root / "Generate.py"
+    if script.is_file():
+        return [sys.executable, str(script)]
     return None
 
 
 def _run_frozen_generator(
     ap_root: Path,
-    gen_bin: Path,
+    gen_cmd: list[str],
     players_dir: Path,
     out_dir: Path,
     gen_seed: int,
 ) -> Path:
     """Runs a frozen Archipelago/MultiworldGG generator binary and returns the generated .zip."""
+    gen_name = Path(gen_cmd[-1]).name
     out_dir.mkdir(parents=True, exist_ok=True)
     before = {p.name for p in out_dir.glob("*.zip")}
     proc = subprocess.run(
         [
-            str(gen_bin),
+            *gen_cmd,
             "--player_files_path",
             str(players_dir),
             "--outputpath",
@@ -702,6 +713,7 @@ def _run_frozen_generator(
             str(gen_seed),
         ],
         cwd=str(ap_root),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
@@ -709,7 +721,7 @@ def _run_frozen_generator(
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         tail = "\n".join(detail.splitlines()[-15:])
-        raise RuntimeError(f"{gen_bin.name} failed (exit {proc.returncode}):\n{tail}")
+        raise RuntimeError(f"{gen_name} failed (exit {proc.returncode}):\n{tail}")
     zips = sorted(
         (p for p in out_dir.glob("*.zip") if p.name not in before),
         key=lambda p: p.stat().st_mtime,
@@ -718,7 +730,7 @@ def _run_frozen_generator(
     if not zips:
         zips = sorted(out_dir.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not zips:
-        raise RuntimeError(f"{gen_bin.name} completed but produced no .zip in {out_dir}.")
+        raise RuntimeError(f"{gen_name} completed but produced no .zip in {out_dir}.")
     return zips[0]
 
 
@@ -755,34 +767,14 @@ def generate_initial_seed(
     out_dir.mkdir(parents=True, exist_ok=True)
     gen_seed = seed if seed is not None else random.randint(1, 2**31 - 1)
 
-    env = ArchipelagoEnv(ap_root)
-    gen_bin = _find_generator_binary(ap_root)
-    multiworld: Any = None
-    if env.load():
-        args = env.Generate.main(
-            [
-                "--player_files_path",
-                str(players_dir),
-                "--outputpath",
-                str(out_dir),
-                "--seed",
-                str(gen_seed),
-            ]
-        )
-        multiworld = env.Main.main(args, gen_seed)
-        zips = sorted(out_dir.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if not zips:
-            raise RuntimeError(f"Archipelago generation completed but produced no .zip in {out_dir}.")
-        zip_path = zips[0]
-        load_env: ArchipelagoEnv | None = env
-    elif gen_bin is not None:
-        zip_path = _run_frozen_generator(ap_root, gen_bin, players_dir, out_dir, gen_seed)
-        load_env = None
-    else:
+    gen_cmd = _find_generator_cmd(ap_root)
+    if gen_cmd is None:
         raise RuntimeError(
-            f"Could not find Archipelago Python modules or generator binary in {ap_root}. "
+            f"Could not find an Archipelago generator (Generate.py or ArchipelagoGenerate) in {ap_root}. "
             "Point Archipelago folder at a MultiworldGG/Archipelago install or source checkout."
         )
+    zip_path = _run_frozen_generator(ap_root, gen_cmd, players_dir, out_dir, gen_seed)
+    load_env = None
 
     # Extract current.archipelago and patches
     version, multidata = load_multidata(zip_path, env=load_env)
@@ -798,7 +790,7 @@ def generate_initial_seed(
     meta = {
         "epoch": 1,
         "seed": gen_seed,
-        "seed_name": multidata.get("seed_name", getattr(multiworld, "seed_name", str(gen_seed))),
+        "seed_name": multidata.get("seed_name", str(gen_seed)),
         "players": {
             s.name: {
                 "game": s.game,
@@ -838,398 +830,28 @@ def run_cog_swap(
     seed: int | None = None,
 ) -> dict[str, Any]:
     """Executes `/cog-swap` against a real Archipelago installation and live session files."""
-    env = ArchipelagoEnv(ap_root)
-    if not env.load():
-        gen_bin = _find_generator_binary(ap_root)
-        if gen_bin is not None:
-            return _run_cog_swap_frozen(
-                ap_root=ap_root,
-                gen_bin=gen_bin,
-                multidata_path=multidata_path,
-                save_path=save_path,
-                players_dir=players_dir,
-                out_dir=out_dir,
-                meta_path=meta_path,
-                dry_run=dry_run,
-                seed=seed,
-            )
+    gen_cmd = _find_generator_cmd(ap_root)
+    if gen_cmd is None:
         raise RuntimeError(
-            f"Could not find Archipelago Python modules or generator binary in {ap_root}. "
+            f"Could not find an Archipelago generator (Generate.py or ArchipelagoGenerate) in {ap_root}. "
             "Point Archipelago folder at a MultiworldGG/Archipelago install or source checkout."
         )
-
-    version, old_multidata = load_multidata(multidata_path, env=env)
-    old_save = load_apsave(save_path, old_multidata, env=env)
-    meta = load_meta(meta_path)
-    staged_yamls = load_player_yamls(players_dir)
-    if not staged_yamls:
-        raise ValueError(f"No player YAML files found in {players_dir}; cannot cog-swap to 0 players.")
-
-    diff = diff_roster(old_multidata, staged_yamls)
-    old_slots = extract_slot_info(old_multidata)
-    old_by_name = {name: (slot, game) for slot, (name, game) in old_slots.items()}
-    old_checks_map = old_save.get("location_checks", {})
-    old_recv_map = old_save.get("received_items", {})
-    old_locs_map = old_multidata.get("locations", {})
-    old_precollected_map = old_multidata.get("precollected_items", {})
-    old_slot_data_map = old_multidata.get("slot_data", {})
-
-    fill_seed = seed if seed is not None else random.randint(1, 2**31 - 1)
-    rng = random.Random(fill_seed)
-
-    # 1. Build a fresh Archipelago MultiWorld using the staged YAMLs via Generate.main
-    with tempfile.TemporaryDirectory(prefix="acs-stage-") as staging_tmp:
-        gen_args = env.Generate.main(
-            [
-                "--player_files_path",
-                str(players_dir),
-                "--outputpath",
-                staging_tmp,
-                "--seed",
-                str(fill_seed),
-            ]
-        )
-
-    from worlds import AutoWorld  # type: ignore
-
-    mw = env.BaseClasses.MultiWorld(len(diff.active))
-    mw.set_seed(fill_seed)
-    mw.seed_name = old_multidata.get("seed_name", mw.seed_name)
-
-    # Configure options from Generate's rolled args
-    player_count = len(diff.active)
-    mw.game = {}
-    mw.player_name = {}
-    mw.worlds = {}
-
-    for slot in range(1, player_count + 1):
-        mw.game[slot] = gen_args.game[slot]
-        mw.player_name[slot] = gen_args.name[slot]
-
-    # Map continuing players between old and new slot indices
-    old_slot_to_new: dict[int, int] = {}
-    continuing_new_slots: set[int] = set()
-    for new_slot, pname in mw.player_name.items():
-        if pname in old_by_name and old_by_name[pname][1] == mw.game[new_slot]:
-            old_slot_to_new[old_by_name[pname][0]] = new_slot
-            continuing_new_slots.add(new_slot)
-
-    # Instantiate worlds & set options (preserving per-player RNG seed for continuing players)
-    mw.set_options(gen_args)
-    for new_slot, pname in mw.player_name.items():
-        if new_slot in continuing_new_slots:
-            saved_pseed = meta.get("players", {}).get(pname, {}).get("player_seed")
-            if saved_pseed is not None:
-                mw.per_slot_randoms[new_slot].seed(saved_pseed)
-
-    AutoWorld.call_all(mw, "generate_early")
-    AutoWorld.call_all(mw, "create_regions")
-    AutoWorld.call_all(mw, "create_items")
-    AutoWorld.call_all(mw, "set_rules")
-    AutoWorld.call_all(mw, "generate_basic")
-
-    # 2. Lock checked locations & subtract already-received items for continuing players
-    checked_by_slot: dict[int, set[int]] = {}
-    already_received_objs: list[Any] = []
-    warnings: list[str] = []
-
-    for new_slot in sorted(continuing_new_slots):
-        pname = mw.player_name[new_slot]
-        old_slot = old_by_name[pname][0]
-        checked = set(old_checks_map.get((0, old_slot), set()))
-        checked_by_slot[new_slot] = checked
-
-        # Lock checked locations with a neutral placeholder so Fill skips them
-        world = mw.worlds[new_slot]
-        for loc in mw.get_locations(new_slot):
-            if loc.address in checked and not loc.locked:
-                placeholder = world.create_filler()
-                loc.place_locked_item(placeholder)
-
-        # Count already-received non-starting items
-        pre_counts = Counter(old_precollected_map.get(old_slot, []))
-        recv_counts: Counter[int] = Counter()
-        for net_item in old_recv_map.get((0, old_slot), []):
-            code = int(net_item[0])
-            if pre_counts[code] > 0:
-                pre_counts[code] -= 1
-            else:
-                recv_counts[code] += 1
-
-        # Remove received items from mw.itempool and collect them for base CollectionState
-        kept_pool = []
-        for item in mw.itempool:
-            if item.player == new_slot and item.code is not None and recv_counts[item.code] > 0:
-                recv_counts[item.code] -= 1
-                already_received_objs.append(item)
-            else:
-                kept_pool.append(item)
-        mw.itempool = kept_pool
-
-        # Any remaining received items not found in itempool (e.g., created dynamically):
-        for code, count in recv_counts.items():
-            if count > 0:
-                item_name = world.item_id_to_name.get(code)
-                if item_name:
-                    for _ in range(count):
-                        already_received_objs.append(world.create_item(item_name))
-
-    # 3. Balance open location count vs remaining itempool count
-    unfilled = mw.get_unfilled_locations()
-    balance_items = [
-        BalanceItem(
-            item_id=int(it.code or 0),
-            player=int(it.player),
-            flags=int(it.classification),
-            name=str(it.name),
-            native_obj=it,
-        )
-        for it in mw.itempool
-    ]
-
-    def _native_filler(slot: int) -> BalanceItem:
-        f_item = mw.worlds[slot].create_filler()
-        return BalanceItem(
-            item_id=int(f_item.code or 0),
-            player=slot,
-            flags=int(f_item.classification),
-            name=str(f_item.name),
-            native_obj=f_item,
-        )
-
-    # Seed CollectionState with all already-received items first so overflow_score can evaluate
-    # which progression items actually unlock currently-gated open locations.
-    for it in already_received_objs:
-        mw.state.collect(it, prevent_sweep=True)
-    mw.state.sweep_for_advancements()
-
-    base_reachable = sum(1 for loc in unfilled if loc.can_reach(mw.state))
-
-    def _native_overflow_score(cand: BalanceItem) -> int:
-        if cand.native_obj is None or not getattr(cand.native_obj, "advancement", False):
-            return 0
-        probe = mw.state.copy()
-        probe.collect(cand.native_obj, prevent_sweep=False)
-        return sum(1 for loc in unfilled if loc.can_reach(probe)) - base_reachable
-
-    balanced = balance_pool(
-        remaining_items=balance_items,
-        open_location_count=len(unfilled),
-        active_slots=list(range(1, player_count + 1)),
-        filler_factory=_native_filler,
-        rng=rng,
-        overflow_score=_native_overflow_score,
+    return _run_cog_swap_frozen(
+        ap_root=ap_root,
+        gen_cmd=gen_cmd,
+        multidata_path=multidata_path,
+        save_path=save_path,
+        players_dir=players_dir,
+        out_dir=out_dir,
+        meta_path=meta_path,
+        dry_run=dry_run,
+        seed=seed,
     )
-    mw.itempool = [bi.native_obj for bi in balanced.items]
-
-    for ov in balanced.overflow_granted:
-        mw.state.collect(ov.native_obj, prevent_sweep=True)
-        warnings.append(
-            f"Overflow progression item '{ov.name}' granted immediately to {mw.player_name[ov.player]} "
-            "because open locations were fewer than remaining progression items."
-        )
-    mw.state.sweep_for_advancements()
-
-    # Safeguard: if a departing player held the only Sphere-0 key for the remaining group
-    # (zero unfilled locations are reachable from current inventory), promote the minimal
-    # unblocking progression item to immediate grant and swap a filler into the itempool.
-    unblocking_overflow: list[BalanceItem] = []
-    while unfilled and not any(loc.can_reach(mw.state) for loc in unfilled):
-        best_idx = None
-        best_gain = 0
-        for idx, cand in enumerate(mw.itempool):
-            if not getattr(cand, "advancement", False):
-                continue
-            probe = mw.state.copy()
-            probe.collect(cand, prevent_sweep=False)
-            gain = sum(1 for loc in unfilled if loc.can_reach(probe))
-            if gain > best_gain:
-                best_gain = gain
-                best_idx = idx
-        if best_idx is None:
-            break
-        promoted = mw.itempool.pop(best_idx)
-        mw.state.collect(promoted, prevent_sweep=False)
-        mw.itempool.append(mw.worlds[promoted.player].create_filler())
-        bi = BalanceItem(
-            item_id=int(promoted.code or 0),
-            player=int(promoted.player),
-            flags=int(promoted.classification),
-            name=str(promoted.name),
-            native_obj=promoted,
-        )
-        unblocking_overflow.append(bi)
-        warnings.append(
-            f"Promoted progression item '{bi.name}' to immediate grant for "
-            f"{mw.player_name[bi.player]} to unblock Sphere-0 after departure."
-        )
-
-    all_native_overflow = balanced.overflow_granted + unblocking_overflow
-
-    # 4. Run Archipelago's native restrictive fill solver
-    AutoWorld.call_all(mw, "pre_fill")
-    env.Fill.distribute_items_restrictive(mw)
-    AutoWorld.call_all(mw, "post_fill")
-
-    # 5. Check slot_data compatibility for continuing players
-    new_slot_data: dict[int, Any] = {}
-    for new_slot in range(1, player_count + 1):
-        generated_sd = mw.worlds[new_slot].fill_slot_data()
-        if new_slot in continuing_new_slots:
-            pname = mw.player_name[new_slot]
-            old_slot = old_by_name[pname][0]
-            old_sd = old_slot_data_map.get(old_slot)
-            if old_sd is not None and generated_sd != old_sd:
-                warnings.append(
-                    f"slot_data for continuing player '{pname}' ({mw.game[new_slot]}) differed "
-                    "from original generation; preserving original slot_data for live save compatibility."
-                )
-                new_slot_data[new_slot] = copy.deepcopy(old_sd)
-            else:
-                new_slot_data[new_slot] = generated_sd
-        else:
-            new_slot_data[new_slot] = generated_sd
-
-    report: dict[str, Any] = {
-        "dry_run": dry_run,
-        "epoch": int(meta.get("epoch", 1)) + (0 if dry_run else 1),
-        "seed_name": mw.seed_name,
-        "continuing": [s.name for s in diff.continuing],
-        "swapped": [s.name for s in diff.swapped],
-        "joining": [s.name for s in diff.joining],
-        "departing": [name for _slot, name, _game in diff.departing],
-        "open_locations": len(unfilled),
-        "filler_added": balanced.filler_added + len(unblocking_overflow),
-        "filler_trimmed": balanced.filler_trimmed,
-        "traps_trimmed": balanced.traps_trimmed,
-        "useful_trimmed": balanced.useful_trimmed,
-        "overflow_granted": len(all_native_overflow),
-        "warnings": warnings,
-    }
-
-    if dry_run:
-        return report
-
-    # 6. Export multidata, preserve historical checked location entries, migrate .apsave
-    out_dir.mkdir(parents=True, exist_ok=True)
-    backup_dir = out_dir / "backups" / f"epoch_{meta.get('epoch', 1)}"
-    backup_session_files(backup_dir, multidata_path, save_path, meta_path)
-
-    # Build new multidata using Archipelago's structures
-    locations_data: dict[int, dict[int, tuple[int, int, int]]] = {
-        s: {} for s in range(1, player_count + 1)
-    }
-    for loc in mw.get_locations():
-        if loc.address is None or loc.item is None:
-            continue
-        p = int(loc.player)
-        if p in continuing_new_slots and loc.address in checked_by_slot.get(p, set()):
-            old_slot = old_by_name[mw.player_name[p]][0]
-            orig = old_locs_map.get(old_slot, {}).get(loc.address)
-            if orig is not None:
-                remapped_target = old_slot_to_new.get(int(orig[1]), p)
-                locations_data[p][loc.address] = (int(orig[0]), remapped_target, int(orig[2]))
-                continue
-        locations_data[p][loc.address] = (
-            int(loc.item.code or 0),
-            int(loc.item.player),
-            int(loc.item.classification),
-        )
-
-    new_multidata = copy.deepcopy(old_multidata)
-    new_multidata["seed_name"] = old_multidata.get("seed_name", mw.seed_name)
-    new_multidata["slot_data"] = new_slot_data
-    new_multidata["slot_info"] = {
-        s: make_network_slot(env, mw.player_name[s], mw.game[s])
-        for s in range(1, player_count + 1)
-    }
-    new_multidata["connect_names"] = {
-        mw.player_name[s]: (0, s) for s in range(1, player_count + 1)
-    }
-    new_multidata["locations"] = locations_data
-    new_multidata["precollected_items"] = {
-        s: [int(it.code) for it in mw.precollected_items[s] if it.code is not None]
-        for s in range(1, player_count + 1)
-    }
-    # Remap / prune per-slot auxiliary hint maps so removed slots never dangle
-    for aux_key in ("checks_in_area", "er_hint_data"):
-        if isinstance(new_multidata.get(aux_key), dict):
-            old_aux = new_multidata[aux_key]
-            new_aux = {}
-            for new_slot in range(1, player_count + 1):
-                if new_slot in continuing_new_slots:
-                    old_slot = old_by_name[mw.player_name[new_slot]][0]
-                    new_aux[new_slot] = copy.deepcopy(old_aux.get(old_slot, {}))
-                else:
-                    new_aux[new_slot] = {}
-            new_multidata[aux_key] = new_aux
-
-    # Refresh datapackage checksums for any newly added games
-    if "datapackage" in new_multidata and hasattr(env.worlds, "network_data_package"):
-        games_in_seed = set(mw.game.values())
-        dp = dict(new_multidata["datapackage"])
-        for g in games_in_seed:
-            if g in env.worlds.network_data_package.get("games", {}):
-                dp[g] = {"checksum": env.worlds.network_data_package["games"][g]["checksum"]}
-        new_multidata["datapackage"] = dp
-
-    new_save = migrate_apsave(
-        old_save=old_save,
-        new_multidata=new_multidata,
-        old_slot_to_new=old_slot_to_new,
-        continuing_new_slots=continuing_new_slots,
-        overflow_granted=all_native_overflow,
-        env=env,
-    )
-
-    multidata_out = out_dir / "current.archipelago"
-    save_out = out_dir / "current.apsave"
-    save_multidata(multidata_out, new_multidata, version=version, env=env)
-    save_apsave(save_out, new_save, env=env)
-
-    # Generate per-slot patch files (if any active worlds emit patches)
-    patches_dir = out_dir / "patches"
-    if patches_dir.exists():
-        shutil.rmtree(patches_dir)
-    patches_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        AutoWorld.call_all(mw, "generate_output", str(patches_dir))
-    except Exception as exc:
-        warnings.append(f"Patch generation note: {exc}")
-
-    # Update session metadata
-    new_epoch = int(meta.get("epoch", 1)) + 1
-    meta["epoch"] = new_epoch
-    meta["seed_name"] = new_multidata["seed_name"]
-    players_meta = meta.setdefault("players", {})
-    for spec in diff.active:
-        if spec.name not in players_meta or players_meta[spec.name].get("game") != spec.game:
-            players_meta[spec.name] = {
-                "game": spec.game,
-                "player_seed": fill_seed,
-                "yaml": spec.raw_doc,
-            }
-    meta.setdefault("history", []).append(
-        {
-            "epoch": new_epoch,
-            "event": "cog-swap",
-            "continuing": report["continuing"],
-            "swapped": report["swapped"],
-            "joining": report["joining"],
-            "departing": report["departing"],
-        }
-    )
-    save_meta(meta_path, meta)
-
-    report["multidata"] = str(multidata_out)
-    report["save"] = str(save_out)
-    report["backup_dir"] = str(backup_dir)
-    return report
 
 
 def _run_cog_swap_frozen(
     ap_root: Path,
-    gen_bin: Path,
+    gen_cmd: list[str],
     multidata_path: Path,
     save_path: Path | None,
     players_dir: Path,
@@ -1259,7 +881,7 @@ def _run_cog_swap_frozen(
 
     with tempfile.TemporaryDirectory(prefix="acs-frozen-swap-") as tmp:
         tmp_dir = Path(tmp)
-        zip_path = _run_frozen_generator(ap_root, gen_bin, players_dir, tmp_dir, fill_seed)
+        zip_path = _run_frozen_generator(ap_root, gen_cmd, players_dir, tmp_dir, fill_seed)
         new_version, fresh_md = load_multidata(zip_path, env=None)
 
         new_slots = extract_slot_info(fresh_md)
@@ -1488,3 +1110,149 @@ def _run_cog_swap_frozen(
         report["save"] = str(save_out)
         report["backup_dir"] = str(backup_dir)
         return report
+
+
+# ---------------------------------------------------------------------------
+# Importing a multiworld generated outside acs
+# ---------------------------------------------------------------------------
+
+
+def _find_player_yaml(name: str, game: str, search_dirs: list[Path]) -> dict[str, Any] | None:
+    """Finds the YAML document whose name and game match an existing slot."""
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for path in sorted(d.iterdir()):
+            if not (path.is_file() and path.suffix.lower() in (".yaml", ".yml")):
+                continue
+            try:
+                docs = [doc for doc in yaml.safe_load_all(path.read_text(encoding="utf-8"))]
+            except (yaml.YAMLError, UnicodeDecodeError):
+                continue
+            for doc in docs:
+                if not isinstance(doc, dict) or str(doc.get("name", "")).strip() != name:
+                    continue
+                try:
+                    if _extract_game_name(doc) == game:
+                        return doc
+                except ValueError:
+                    continue
+    return None
+
+
+def import_existing_game(
+    game_path: Path,
+    save_path: Path | None,
+    yaml_dirs: list[Path],
+    players_dir: Path,
+    out_dir: Path,
+    meta_path: Path,
+) -> dict[str, Any]:
+    """Copies a multiworld generated outside acs (AP_*.zip or .archipelago, plus its .apsave)
+    into the session so it can be hosted and cog-swapped. The originals are only read.
+
+    Every player slot needs its original YAML (same name and game) so later cog-swaps can
+    regenerate that player's world; they are looked up in `players_dir` and `yaml_dirs`.
+    """
+    game_path = game_path.resolve()
+    if not game_path.is_file():
+        raise ValueError(f"Game file not found: {game_path}")
+    if save_path is None:
+        sibling = game_path.with_suffix(".apsave")
+        save_path = sibling if sibling.is_file() else None
+    elif not save_path.is_file():
+        raise ValueError(f"Save file not found: {save_path}")
+
+    version, multidata = load_multidata(game_path, env=None)
+    old_save = load_apsave(save_path, multidata, env=None)
+    if save_path is not None and old_save.get("seed_name") not in (None, multidata.get("seed_name")):
+        raise ValueError(
+            f"{save_path.name} belongs to seed {old_save.get('seed_name')}, "
+            f"not {multidata.get('seed_name')}."
+        )
+
+    slot_info = multidata.get("slot_info", {})
+    slots = {
+        sid: ng
+        for sid, ng in extract_slot_info(multidata).items()
+        if int(getattr(slot_info.get(sid), "type", 1)) == 1
+    }
+    search = [players_dir, *yaml_dirs]
+    found: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    for _sid, (name, game) in sorted(slots.items()):
+        doc = _find_player_yaml(name, game, search)
+        if doc is None:
+            missing.append(f"{name} ({game})")
+        else:
+            found[name] = doc
+    if missing:
+        raise ValueError(
+            "This game was generated without acs, so it needs each player's original .yaml "
+            "(same name and game) to cog-swap later. Missing: "
+            + ", ".join(missing)
+            + ". Drop those .yaml files onto the window (or put them next to the game file), "
+            "then import again."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    multidata_out = out_dir / "current.archipelago"
+    save_out = out_dir / "current.apsave"
+    if multidata_out.is_file():
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup_session_files(out_dir / "backups" / f"pre_import_{stamp}", multidata_out, save_out, meta_path)
+
+    # Stage YAMLs for players not already in Players/ (never overwriting a staged one).
+    players_dir.mkdir(parents=True, exist_ok=True)
+    staged = {s.name for s in load_player_yamls(players_dir)}
+    for name, doc in found.items():
+        if name in staged:
+            continue
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
+        dest = players_dir / f"{safe}.yaml"
+        n = 1
+        while dest.exists():
+            n += 1
+            dest = players_dir / f"{safe}_{n}.yaml"
+        dest.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+    # Write the multidata unchanged (same bytes) and the save, if any.
+    if zipfile.is_zipfile(game_path):
+        with zipfile.ZipFile(game_path, "r") as zf:
+            member = next(n for n in zf.namelist() if n.endswith(".archipelago"))
+            multidata_out.write_bytes(zf.read(member))
+    else:
+        shutil.copyfile(game_path, multidata_out)
+    if save_path is not None:
+        shutil.copyfile(save_path, save_out)
+    else:
+        save_apsave(save_out, empty_apsave(multidata), env=None)
+
+    patches_dir = out_dir / "patches"
+    if patches_dir.exists():
+        shutil.rmtree(patches_dir)
+    patches = _extract_patches_from_zip(game_path, patches_dir)
+
+    meta = {
+        "epoch": 1,
+        "seed": None,
+        "seed_name": multidata.get("seed_name"),
+        "imported_from": str(game_path),
+        "players": {
+            name: {"game": game, "player_seed": None, "yaml": found[name]}
+            for _sid, (name, game) in sorted(slots.items())
+        },
+        "history": [
+            {"epoch": 1, "event": "import", "players": [n for _s, (n, _g) in sorted(slots.items())]}
+        ],
+    }
+    save_meta(meta_path, meta)
+
+    return {
+        "epoch": 1,
+        "seed_name": meta["seed_name"],
+        "multidata": str(multidata_out),
+        "save": str(save_out),
+        "patches": patches,
+        "players": [{"name": n, "game": g} for _s, (n, g) in sorted(slots.items())],
+    }
