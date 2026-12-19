@@ -354,8 +354,14 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             let token = host_session.token()?;
             let inbox = YamlInbox {
                 players_dir: host_session.players_dir(),
+                worlds_dir: Some(ap_env.custom_worlds.clone()),
+                extras_root: Some(ap_env.root.clone()),
                 token: Some(token.clone()),
-                on_received: None,
+                on_received: Some(Arc::new(|fname, _| {
+                    if fname.to_ascii_lowercase().ends_with(".apworld") {
+                        eprintln!("Got {fname} from a friend. Type /sync-refresh to share it.");
+                    }
+                })),
             };
             let shared = SharedState::new(published, Some(inbox))?;
             if tunnel_enabled {
@@ -681,7 +687,26 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             if interactive {
                 eprintln!("Sent {saved} to host (auto-accepted into Players/).");
             }
-            Ok(json!({"uploaded": saved}))
+            // Also send the .apworld for this game, if it's one of our custom worlds.
+            let game = std::fs::read_to_string(&file)
+                .map(|t| archipelago_cog_swap::host::parse_yaml_summary(&t, &saved).1)
+                .unwrap_or_default();
+            let world = resolve_ap(&settings)
+                .ok()
+                .and_then(|env| ap_env::find_apworld_for_game(&env.custom_worlds, &game));
+            let mut world_sent = None;
+            if let Some(w) = world {
+                match peer::upload_world(&room_code, peer_address, &w) {
+                    Ok(kept) => {
+                        if interactive && !kept {
+                            eprintln!("Sent {} to host.", w.display());
+                        }
+                        world_sent = Some(w);
+                    }
+                    Err(e) => eprintln!("Could not send {}: {e}", w.display()),
+                }
+            }
+            Ok(json!({"uploaded": saved, "world": world_sent}))
         }
 
         Command::Disable => {

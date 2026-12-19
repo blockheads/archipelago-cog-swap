@@ -327,3 +327,125 @@ mod tests {
         ));
     }
 }
+
+/// Finds the `.apworld` in `custom_worlds` that provides `game`: either its `archipelago.json`
+/// names the game, or one of its Python files declares `game = "<game>"` (the World class).
+pub fn find_apworld_for_game(custom_worlds: &Path, game: &str) -> Option<PathBuf> {
+    let game = game.trim();
+    if game.is_empty() {
+        return None;
+    }
+    let mut worlds: Vec<PathBuf> = std::fs::read_dir(custom_worlds)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("apworld"))
+        })
+        .collect();
+    worlds.sort();
+    worlds.into_iter().find(|p| apworld_provides(p, game))
+}
+
+fn apworld_provides(path: &Path, game: &str) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let quoted = [format!("\"{game}\""), format!("'{game}'")];
+    for i in 0..zip.len() {
+        let Ok(mut entry) = zip.by_index(i) else {
+            continue;
+        };
+        let name = entry.name().map(|n| n.to_string()).unwrap_or_default();
+        let is_manifest = name.ends_with("archipelago.json");
+        if !(is_manifest || name.ends_with(".py")) || entry.size() > 8 << 20 {
+            continue;
+        }
+        let mut text = String::new();
+        if entry.read_to_string(&mut text).is_err() {
+            continue;
+        }
+        if is_manifest {
+            let declared = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("game").and_then(|g| g.as_str()).map(str::to_owned));
+            if declared.as_deref() == Some(game) {
+                return true;
+            }
+            continue;
+        }
+        let declares = text.lines().any(|line| {
+            let t = line.trim_start();
+            t.starts_with("game")
+                && t.contains('=')
+                && quoted.iter().any(|q| {
+                    t.split_once('=')
+                        .is_some_and(|(_, rhs)| rhs.trim().starts_with(q.as_str()))
+                })
+        });
+        if declares {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod apworld_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn apworld(path: &Path, files: &[(&str, &str)]) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, body) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn finds_apworld_by_world_class_or_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cw = tmp.path();
+        apworld(
+            &cw.join("sm64hacks.apworld"),
+            &[(
+                "sm64hacks/__init__.py",
+                "class SM64HackWorld(World):\n    game: ClassVar[str] = \"SM64 Romhack\"\n",
+            )],
+        );
+        apworld(
+            &cw.join("fm.apworld"),
+            &[
+                ("fm/__init__.py", "game = GAME_NAME\n"),
+                (
+                    "fm/archipelago.json",
+                    r#"{"game": "Yu-Gi-Oh! Forbidden Memories"}"#,
+                ),
+            ],
+        );
+        apworld(
+            &cw.join("other.apworld"),
+            &[("other/__init__.py", "game = 'SM64 Romhack Extra'\n")],
+        );
+        std::fs::write(cw.join("broken.apworld"), b"not a zip").unwrap();
+
+        assert_eq!(
+            find_apworld_for_game(cw, "SM64 Romhack"),
+            Some(cw.join("sm64hacks.apworld"))
+        );
+        assert_eq!(
+            find_apworld_for_game(cw, "Yu-Gi-Oh! Forbidden Memories"),
+            Some(cw.join("fm.apworld"))
+        );
+        assert_eq!(find_apworld_for_game(cw, "Factorio"), None);
+    }
+}
