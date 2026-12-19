@@ -21,7 +21,7 @@ pub struct RoomInfo {
     pub server_address: String,
     pub has_password: bool,
     /// When true, the host tunnels Archipelago MultiServer traffic over iroh (zero port forwarding;
-    /// clients connect locally to `localhost:<port>` opened by `acs`).
+    /// clients connect locally to `127.0.0.1:<port>` opened by `acs`).
     #[serde(default)]
     pub tunnel_enabled: bool,
     /// Monotonically incremented on every `/cog-swap` so clients detect and auto-sync changes.
