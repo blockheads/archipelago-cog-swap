@@ -2,8 +2,7 @@
 //! and optionally watch for `/cog-swap` epoch bumps.
 use crate::{
     deploy::{DeployReport, Target},
-    files::fold,
-    pack::{Entry, FileKind, Pack},
+    pack::{patch_is_for_slot, Entry, FileKind, Pack},
     peer::{self, RoomCode},
     store::Store,
     Result,
@@ -30,13 +29,13 @@ pub struct SyncSummary {
 /// - Always includes all `ApWorld` and `Template` entries.
 /// - Includes `Patch` entries matching `slot_name` (or all patches if `slot_name` is unset).
 pub fn select_entries<'a>(pack: &'a Pack, slot_name: Option<&str>) -> Vec<&'a Entry> {
-    let wanted_slot = slot_name.map(fold);
+    let wanted_slot = slot_name;
     pack.files
         .iter()
         .filter(|e| match e.kind {
             FileKind::ApWorld | FileKind::Template => true,
             FileKind::Patch => match (&wanted_slot, &e.slot_name) {
-                (Some(w), Some(s)) => fold(s) == *w,
+                (Some(w), Some(s)) => patch_is_for_slot(s, w),
                 _ => true,
             },
         })
@@ -190,4 +189,65 @@ pub fn watch_with_callback<F: FnMut(&Pack)>(
 fn pack_fingerprint(pack: &Pack) -> String {
     let bytes = serde_json::to_vec(pack).unwrap_or_default();
     blake3::hash(&bytes).to_hex().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::{slot_file_key, RoomInfo, SCHEMA};
+
+    #[test]
+    fn patch_for_player_with_space_in_name_is_selected() {
+        let entry = |path: &str, slot: Option<&str>, kind| Entry {
+            path: path.into(),
+            size: 1,
+            hash: "0".repeat(64),
+            kind,
+            slot_name: slot.map(str::to_owned),
+        };
+        let pack = Pack {
+            schema: SCHEMA,
+            name: "t".into(),
+            host: "h".into(),
+            room: RoomInfo::default(),
+            files: vec![
+                entry("custom_worlds/x.apworld", None, FileKind::ApWorld),
+                entry(
+                    "acs_patches/AP_636_P1_John_Mon.appxd",
+                    Some("John_Mon"),
+                    FileKind::Patch,
+                ),
+                entry(
+                    "acs_patches/AP_636_P2_Bob.apmc",
+                    Some("Bob"),
+                    FileKind::Patch,
+                ),
+                entry(
+                    "acs_patches/AP_636_P3_bighass_SHAR_0.6.8.apshar",
+                    Some("bighass_SHAR_0.6.8"),
+                    FileKind::Patch,
+                ),
+            ],
+        };
+        let picked: Vec<&str> = select_entries(&pack, Some("John Mon"))
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(
+            picked,
+            [
+                "custom_worlds/x.apworld",
+                "acs_patches/AP_636_P1_John_Mon.appxd"
+            ]
+        );
+        assert_eq!(slot_file_key("Who? Me"), slot_file_key("Who_Me"));
+        // A world-specific suffix after the player name still matches that player only.
+        let picked: Vec<&str> = select_entries(&pack, Some("bighass"))
+            .iter()
+            .filter(|e| e.kind == FileKind::Patch)
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(picked, ["acs_patches/AP_636_P3_bighass_SHAR_0.6.8.apshar"]);
+        assert!(!patch_is_for_slot("bighass_SHAR_0.6.8", "big"));
+    }
 }

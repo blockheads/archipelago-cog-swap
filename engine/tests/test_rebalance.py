@@ -350,3 +350,12 @@ def test_cog_swap_unblocks_sphere_zero_when_departed_held_only_key() -> None:
     assert new_save["received_items"][(0, 1)][0].item == 10
     _verify_beatable(new_md, new_save, {1: alice_world})
 
+
+
+def test_slot_file_key_matches_archipelago_output_names() -> None:
+    from acs_engine.rebalance import _slot_file_key
+
+    # Archipelago writes "John Mon" as AP_<seed>_P1_John_Mon.<ext>
+    assert _slot_file_key("John Mon") == _slot_file_key("John_Mon")
+    assert _slot_file_key("Who? Me") == _slot_file_key("Who_Me")
+    assert _slot_file_key("Alice") != _slot_file_key("Bob")
