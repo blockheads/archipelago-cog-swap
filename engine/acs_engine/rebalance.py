@@ -667,6 +667,13 @@ def rebalance_abstract_worlds(
 # ---------------------------------------------------------------------------
 
 
+def _slot_file_key(name: str) -> str:
+    """A player name as Archipelago writes it into output filenames (invalid filename
+    characters dropped, spaces -> `_`), case-folded: "John Mon" matches `..._P1_John_Mon.appxd`."""
+    safe = "".join(c for c in name.strip() if c not in '<>:"/\\|?*')
+    return safe.replace(" ", "_").casefold()
+
+
 def _find_generator_binary(ap_root: Path) -> Path | None:
     """Locates a frozen Archipelago / MultiworldGG generator executable inside `ap_root`."""
     for name in (
@@ -1441,13 +1448,13 @@ def _run_cog_swap_frozen(
 
         # Keep existing patches for continuing players; extract fresh patches for joining/swapped
         patches_dir = out_dir / "patches"
-        continuing_names = {s.name.casefold() for s in diff.continuing}
+        continuing_names = {_slot_file_key(s.name) for s in diff.continuing}
         existing_continuing: dict[str, bytes] = {}
         if patches_dir.is_dir():
             for p in patches_dir.iterdir():
                 if p.is_file():
                     parts = p.stem.split("_", 3)
-                    if len(parts) == 4 and parts[0] == "AP" and parts[3].casefold() in continuing_names:
+                    if len(parts) == 4 and parts[0] == "AP" and _slot_file_key(parts[3]) in continuing_names:
                         existing_continuing[p.name] = p.read_bytes()
             shutil.rmtree(patches_dir)
         patches_dir.mkdir(parents=True, exist_ok=True)
@@ -1456,7 +1463,7 @@ def _run_cog_swap_frozen(
         if existing_continuing:
             for p in list(patches_dir.iterdir()):
                 parts = p.stem.split("_", 3)
-                if len(parts) == 4 and parts[0] == "AP" and parts[3].casefold() in continuing_names:
+                if len(parts) == 4 and parts[0] == "AP" and _slot_file_key(parts[3]) in continuing_names:
                     p.unlink()
             for fname, data in existing_continuing.items():
                 (patches_dir / fname).write_bytes(data)

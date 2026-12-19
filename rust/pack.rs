@@ -154,6 +154,19 @@ impl Pack {
     }
 }
 
+/// A player name as Archipelago writes it into output filenames (`AP_<seed>_P<n>_<name>.<ext>`):
+/// characters invalid in filenames dropped, spaces turned into `_`; case-folded for comparison.
+/// "John Mon" and the `John_Mon` in `AP_..._P1_John_Mon.appxd` give the same key.
+pub fn slot_file_key(name: &str) -> String {
+    let safe: String = name
+        .trim()
+        .chars()
+        .filter(|c| !"<>:\"/\\|?*".contains(*c))
+        .map(|c| if c == ' ' { '_' } else { c })
+        .collect();
+    crate::files::fold(&safe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
