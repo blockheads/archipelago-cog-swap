@@ -15,7 +15,7 @@ From the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap
 2. Make sure **Archipelago folder** points to your Archipelago / MultiworldGG install.
 3. Paste the **Room code** from the host.
 4. Drag & drop your `.yaml` onto the window. It sends your `.yaml` to the host and auto-syncs all `.apworld`s and your patch file once the world is generated.
-5. Click **Copy** (`localhost:38281`) and **Launch Archipelago**, then connect your game client to `localhost:38281`. Keep `acs` open while playing.
+5. Click **Copy** (`127.0.0.1:38281`) and **Launch Archipelago**, then connect your game client to `127.0.0.1:38281`. Keep `acs` open while playing.
 6. Click **Restore** when you're done to put your original files back.
 
 ## Hosting a game
@@ -25,7 +25,7 @@ From the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap
 3. Click **Start hosting**, click **Copy room code**, and send it to your friends.
 4. Drop your own `.yaml` onto the window if you're playing. Friends' `.yaml`s show up in **Players** automatically when they drop theirs.
 5. Click **Generate world**. Your server starts locally and friends auto-sync.
-6. **Mid-run join / leave / game swap:** Have new or swapping players drop their `.yaml`, click **Remove** on anyone leaving, and click **Cog-Swap**. Everyone keeps their progress and reconnects to `localhost:38281`.
+6. **Mid-run join / leave / game swap:** Have new or swapping players drop their `.yaml`, click **Remove** on anyone leaving, and click **Cog-Swap**. Everyone keeps their progress and reconnects to `127.0.0.1:38281`.
 
 ## Examples
 
@@ -34,6 +34,6 @@ From the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap
 1. **Host (Minecraft):** Opens `acs` → **Host** → **Start hosting** → sends room code to friend → drops `Minecraft.yaml` onto the window.
 2. **Friend (Forbidden Memories):** Opens `acs` → pastes room code → drops `Yu-Gi-Oh.Forbidden.Memories.yaml` onto the window. Their name appears on the host's screen and `fm.apworld` syncs automatically if it's in the host's `custom_worlds/`.
 3. **Host clicks Generate world:**
-   * Host gets `AP_..._P1_Host.apmc` in their session patches and clicks **Launch Archipelago** (opens the `.apmc` directly in Minecraft Client) → connects to `localhost:38281`.
-   * Friend clicks **Launch Archipelago** → opens **BizHawk Client**, loads their Forbidden Memories ISO in BizHawk, and connects to `localhost:38281`.
-4. **Someone joins later:** New friend pastes the same room code and drops their `.yaml`. Host clicks **Cog-Swap**. Remaining checks rebalance across all players, everyone's existing checks/items stay intact, and everyone reconnects to `localhost:38281`.
+   * Host gets `AP_..._P1_Host.apmc` in their session patches and clicks **Launch Archipelago** (opens the `.apmc` directly in Minecraft Client) → connects to `127.0.0.1:38281`.
+   * Friend clicks **Launch Archipelago** → opens **BizHawk Client**, loads their Forbidden Memories ISO in BizHawk, and connects to `127.0.0.1:38281`.
+4. **Someone joins later:** New friend pastes the same room code and drops their `.yaml`. Host clicks **Cog-Swap**. Remaining checks rebalance across all players, everyone's existing checks/items stay intact, and everyone reconnects to `127.0.0.1:38281`.
