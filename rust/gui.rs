@@ -39,6 +39,8 @@ enum PickKind {
 }
 
 enum UiMsg {
+    /// Re-read live check stats after the server saved; applied only if nothing else is running.
+    HostStatsRefreshed(Box<archipelago_cog_swap::peer::Published>),
     Log(String),
     Progress(String, f32),
     PackLoaded(Box<Pack>),
@@ -101,6 +103,10 @@ struct App {
     staged_yamls: Vec<StagedYaml>,
     removed_yamls: Vec<StagedYaml>,
     host_pack: Option<Pack>,
+    /// Live check stats: when the save was last looked at, and its mtime when last read.
+    stats_polled: Option<Instant>,
+    stats_save_mtime: Option<std::time::SystemTime>,
+    stats_refreshing: Arc<AtomicBool>,
     console_input: String,
     running_host: Option<RunningHost>,
 
@@ -237,6 +243,9 @@ impl App {
             staged_yamls: vec![],
             removed_yamls: vec![],
             host_pack: None,
+            stats_polled: None,
+            stats_save_mtime: None,
+            stats_refreshing: Arc::new(AtomicBool::new(false)),
             console_input: String::new(),
             running_host: None,
             busy: None,
@@ -357,6 +366,14 @@ impl App {
                         report.departing.len(),
                     ));
                     self.refresh_host_roster();
+                }
+                UiMsg::HostStatsRefreshed(published) => {
+                    if self.busy.is_none() {
+                        if let Some(rh) = self.running_host.as_ref() {
+                            self.host_pack = Some(published.pack.clone());
+                            let _ = rh.peer_server.state.update(*published);
+                        }
+                    }
                 }
                 UiMsg::HostGenerateDone {
                     msg,
@@ -648,6 +665,63 @@ impl App {
             return Some(patches[0].1.clone());
         }
         None
+    }
+
+    /// Archipelago's server writes its `.apsave` about once a minute. When it changes, re-read
+    /// the check/item counts so the Players list (and friends' view) stays live.
+    fn maybe_refresh_host_stats(&mut self, ctx: &egui::Context) {
+        let Some(rh) = self.running_host.as_ref() else {
+            return;
+        };
+        if self.busy.is_some()
+            || self.stats_refreshing.load(Ordering::Relaxed)
+            || self
+                .stats_polled
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.stats_polled = Some(Instant::now());
+        let mtime = std::fs::metadata(rh.session.save_path())
+            .and_then(|m| m.modified())
+            .ok();
+        if mtime.is_none() || mtime == self.stats_save_mtime {
+            return;
+        }
+        self.stats_save_mtime = mtime;
+        let (Ok(ap_env), Ok(session)) = (
+            self.resolved_ap_env(),
+            HostSession::open(&PathBuf::from(self.session_dir_str.trim())),
+        ) else {
+            return;
+        };
+        let Ok(engine) = self.resolved_engine(&ap_env) else {
+            return;
+        };
+        let (pack_name, addr, has_pw) = (
+            rh.pack_name.clone(),
+            format!("127.0.0.1:{}", rh.port),
+            rh.password.is_some(),
+        );
+        let flag = self.stats_refreshing.clone();
+        flag.store(true, Ordering::Relaxed);
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            if let Ok(p) = session.build_published(
+                &ap_env,
+                Some(&engine),
+                &pack_name,
+                &addr,
+                has_pw,
+                true,
+                true,
+            ) {
+                let _ = tx.send(UiMsg::HostStatsRefreshed(Box::new(p)));
+                repaint.request_repaint();
+            }
+            flag.store(false, Ordering::Relaxed);
+        });
     }
 
     fn upload_yaml_file(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -1159,6 +1233,7 @@ impl eframe::App for App {
         self.drain_messages(ctx);
         self.handle_dropped_files(ctx);
         self.maybe_auto_sync(ctx);
+        self.maybe_refresh_host_stats(ctx);
 
         if self.busy.is_some()
             || self.watching
