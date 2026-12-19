@@ -25,7 +25,17 @@ From the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap
 3. Click **Start hosting**, click **Copy room code**, and send it to your friends.
 4. Drop your own `.yaml` onto the window if you're playing. Friends' `.yaml`s show up in **Players** automatically when they drop theirs.
 5. Click **Generate world**. Your server starts locally and friends auto-sync.
-6. **Mid-run join / leave / game swap:** Have new or swapping players drop their `.yaml`, click **Remove** on anyone leaving, and click **Cog-Swap**. Everyone keeps their progress and reconnects to `localhost:38281`.
+6. For a mid-run change, have new or swapping players drop their `.yaml` and click **Remove** on anyone leaving. **Dry-run** previews the swap against the last saved progress. **Cog-Swap** runs the checks again before applying it. After a successful swap, reconnect to `localhost:38281`.
+
+## How swaps protect progression
+
+Archipelago applies each game's rules, locks fixed rewards, fills open checks and tests whether the players can finish. The server file records the resulting placements and the order in which checks can become reachable. It omits the rules and lock markers. Shuffling that file again can put a key behind its own door or move a fixed reward like **Egypt saved** away from the last Forbidden Memories duel.
+
+Cog-Swap runs the host's generator with the original seed. A temporary helper world reserves completed checks before Archipelago fills the remaining ones. It accounts for items already received from players who left and checks every goal against saved progress. The helper stays out of the published session. If an old check sent an item to a player who left, its new recipient gets the replacement on reconnect.
+
+Some patches, including Pokémon XD, record which checks give local items. If too few other checks remain after a departure, try staging the replacement game in the same swap. A rejected swap leaves the existing world and save in place.
+
+Keep the original `session_meta.json`, world, save, patches and game versions together. A swap stops if a continuing player's check IDs, world settings, connection identity or patch would be incompatible. This can happen when a game embeds a slot number in its patch. Race seeds and item-link groups are unsupported. Swaps cannot repair a world damaged by a previous reshuffle. Successful swaps keep the previous session files under `backups/`.
 
 ## Examples
 
