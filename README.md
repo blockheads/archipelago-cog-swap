@@ -15,6 +15,7 @@ From the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap
 2. Make sure **Archipelago folder** points to your Archipelago / MultiworldGG install.
 3. Paste the **Room code** from the host.
 4. Drag & drop your `.yaml` onto the window. It sends your `.yaml` to the host and auto-syncs all `.apworld`s and your patch file once the world is generated.
+   If your game is a custom world, your `.apworld` is sent to the host automatically along with your `.yaml`. Some worlds need an extra data file too (e.g. SM64 Romhack's `.json` in `sm64hack_jsons/custom_jsons/`): drop it onto the window from inside your Archipelago folder and the host gets it in the same place. The host's existing files are never replaced, and programs (`.py`, `.exe`, …) are never sent.
 5. Click **Copy** (`localhost:38281`) and **Launch Archipelago**, then connect your game client to `localhost:38281`. Keep `acs` open while playing.
 6. Click **Restore** when you're done to put your original files back.
 

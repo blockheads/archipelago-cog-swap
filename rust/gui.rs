@@ -15,7 +15,7 @@ use archipelago_cog_swap::{
 use eframe::egui;
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -39,6 +39,8 @@ enum PickKind {
 }
 
 enum UiMsg {
+    /// A friend's .apworld landed in custom_worlds: reshare files with everyone.
+    WorldsChanged,
     Log(String),
     Progress(String, f32),
     PackLoaded(Box<Pack>),
@@ -375,6 +377,7 @@ impl App {
                     self.refresh_host_roster();
                 }
                 UiMsg::RosterChanged => self.refresh_host_roster(),
+                UiMsg::WorldsChanged => self.resync_files(),
                 UiMsg::Done => {
                     self.busy = None;
                     self.progress = None;
@@ -650,6 +653,29 @@ impl App {
         None
     }
 
+    /// Republishes the host's synced files (e.g. after a friend's .apworld arrived).
+    fn resync_files(&mut self) {
+        if let (Ok(ap_env), Some(rh)) = (self.resolved_ap_env(), self.running_host.as_ref()) {
+            let eng = self.resolved_engine(&ap_env).ok();
+            let addr = format!("127.0.0.1:{}", rh.port);
+            match rh.session.build_published(
+                &ap_env,
+                eng.as_ref(),
+                &rh.pack_name,
+                &addr,
+                rh.password.is_some(),
+                true,
+                true,
+            ) {
+                Ok(p) => {
+                    let _ = rh.peer_server.state.update(p);
+                    self.set_ok("Refreshed synced files.");
+                }
+                Err(e) => self.set_err(e.message),
+            }
+        }
+    }
+
     fn upload_yaml_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         let code = match RoomCode::parse(self.room_code_input.trim()) {
             Ok(c) => c,
@@ -662,14 +688,20 @@ impl App {
             self.set_err(format!("File not found: {}", path.display()));
             return;
         }
-        // Auto-fill Slot name from the dropped/selected .yaml file.
+        // Auto-fill Slot name from the dropped/selected .yaml file, and find the .apworld for
+        // its game (if it's a custom world) so the host gets it too.
+        let custom_worlds = self.resolved_ap_env().ok().map(|e| e.custom_worlds);
+        let mut world: Option<PathBuf> = None;
         if let Ok(text) = std::fs::read_to_string(&path) {
             let fname = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let (player_name, _) = host::parse_yaml_summary(&text, &fname);
+            let (player_name, game) = host::parse_yaml_summary(&text, &fname);
+            world = custom_worlds
+                .as_deref()
+                .and_then(|cw| ap_env::find_apworld_for_game(cw, &game));
             if !player_name.is_empty() {
                 self.slot_str = player_name;
                 self.save_settings();
@@ -684,13 +716,95 @@ impl App {
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             match peer::upload_yaml(&code, None, &path, None) {
-                Ok(name) => {
+                Ok(mut name) => {
+                    if let Some(w) = &world {
+                        let wname = w.file_name().unwrap_or_default().to_string_lossy();
+                        match peer::upload_world(&code, None, w) {
+                            Ok(false) => name = format!("{name} and {wname}"),
+                            Ok(true) => {}
+                            Err(e) => {
+                                let _ = tx.send(UiMsg::Log(format!("Could not send {wname}: {e}")));
+                            }
+                        }
+                    }
                     let _ = tx.send(UiMsg::YamlUploaded(name));
                 }
                 Err(e) => {
                     let _ = tx.send(UiMsg::Error(e.message));
                 }
             }
+            repaint.request_repaint();
+        });
+    }
+
+    /// Sends dropped non-YAML files to the host: an `.apworld` goes into its `custom_worlds`;
+    /// any other data file (e.g. a romhack's `.json`) must be inside this player's Archipelago
+    /// folder and lands at the same relative path in the host's.
+    fn send_extra_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let code = match RoomCode::parse(self.room_code_input.trim()) {
+            Ok(c) => c,
+            Err(_) => {
+                self.set_err("Paste the host's room code first.");
+                return;
+            }
+        };
+        let ap_root = match self.resolved_ap_env() {
+            Ok(e) => e.root,
+            Err(e) => {
+                self.set_err(e.message);
+                return;
+            }
+        };
+        let mut jobs: Vec<(PathBuf, Option<String>)> = vec![];
+        for p in paths {
+            let is_world = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("apworld"));
+            if is_world {
+                jobs.push((p, None));
+                continue;
+            }
+            match extra_rel_path(&ap_root, &p) {
+                Ok(rel) => jobs.push((p, Some(rel))),
+                Err(msg) => {
+                    self.set_err(msg);
+                    return;
+                }
+            }
+        }
+        self.busy = Some("Sending files...".into());
+        self.error = None;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let mut sent = vec![];
+            for (path, rel) in jobs {
+                let shown = rel.clone().unwrap_or_else(|| {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                let res = match &rel {
+                    Some(r) => peer::upload_extra(&code, None, &path, r),
+                    None => peer::upload_world(&code, None, &path),
+                };
+                match res {
+                    Ok(false) => sent.push(shown),
+                    Ok(true) => sent.push(format!("{shown} (host already had it)")),
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::Error(format!(
+                            "Could not send {shown}: {}",
+                            e.message
+                        )));
+                        repaint.request_repaint();
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(UiMsg::Done);
+            let _ = tx.send(UiMsg::Status(format!("Sent to host: {}", sent.join(", "))));
             repaint.request_repaint();
         });
     }
@@ -775,9 +889,14 @@ impl App {
         let repaint = ctx.clone();
         let inbox = YamlInbox {
             players_dir: session.players_dir(),
+            worlds_dir: Some(ap_env.custom_worlds.clone()),
+            extras_root: Some(ap_env.root.clone()),
             token: Some(token.clone()),
             on_received: Some(Arc::new(move |fname, _| {
                 let _ = tx.send(UiMsg::Status(format!("Received {fname} from friend.")));
+                if fname.to_ascii_lowercase().ends_with(".apworld") {
+                    let _ = tx.send(UiMsg::WorldsChanged);
+                }
                 let _ = tx.send(UiMsg::RosterChanged);
                 repaint.request_repaint();
             })),
@@ -1131,16 +1250,20 @@ impl App {
         if dropped.is_empty() {
             return;
         }
-        let yamls: Vec<PathBuf> = dropped
-            .into_iter()
-            .filter(|p| {
-                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
-                })
-            })
-            .collect();
+        let (yamls, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+        });
+        if !others.is_empty() {
+            match self.mode {
+                Mode::Play => self.send_extra_files(ctx, others),
+                Mode::Host => self.set_err(
+                    "Only .yaml files can be dropped here. Put other files in your Archipelago folder.",
+                ),
+            }
+        }
         if yamls.is_empty() {
-            self.set_err("Only .yaml files can be dropped here.");
             return;
         }
         match self.mode {
@@ -1686,26 +1809,7 @@ impl App {
                     .add_enabled(idle, egui::Button::new("Resync files"))
                     .clicked()
             {
-                if let (Ok(ap_env), Some(rh)) = (self.resolved_ap_env(), self.running_host.as_ref())
-                {
-                    let eng = self.resolved_engine(&ap_env).ok();
-                    let addr = format!("127.0.0.1:{}", rh.port);
-                    match rh.session.build_published(
-                        &ap_env,
-                        eng.as_ref(),
-                        &rh.pack_name,
-                        &addr,
-                        rh.password.is_some(),
-                        true,
-                        true,
-                    ) {
-                        Ok(p) => {
-                            let _ = rh.peer_server.state.update(p);
-                            self.set_ok("Refreshed synced files.");
-                        }
-                        Err(e) => self.set_err(e.message),
-                    }
-                }
+                self.resync_files();
             }
         });
 
@@ -1813,6 +1917,29 @@ impl App {
 
 /// Picks a local port for `MultiServer`: uses `custom` if specified, otherwise prefers
 /// Archipelago's default `38281` and falls back to any free local port if `38281` is busy.
+/// The `/`-separated path of `file` inside the Archipelago folder `ap_root`, which is where the
+/// host will put its copy. Files elsewhere can't be placed meaningfully, so they're refused.
+fn extra_rel_path(ap_root: &Path, file: &Path) -> std::result::Result<String, String> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let root = ap_root
+        .canonicalize()
+        .unwrap_or_else(|_| ap_root.to_path_buf());
+    let full = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let rel = full.strip_prefix(&root).map_err(|_| {
+        format!(
+            "{name} isn't inside your Archipelago folder. Put it where your game expects it \
+             (e.g. sm64hack_jsons/custom_jsons for SM64 Romhack), then drop it from there."
+        )
+    })?;
+    let rel = rel
+        .iter()
+        .map(|c| c.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    peer::check_extra_path(&rel).map_err(|e| e.message)?;
+    Ok(rel)
+}
+
 fn pick_host_port(custom: &str) -> u16 {
     if let Ok(p) = custom.trim().parse::<u16>() {
         if p != 0 {
@@ -1835,6 +1962,25 @@ mod tests {
         assert!(super::prefers_x11(true, true));
         assert!(super::prefers_x11(true, false));
         assert!(!super::prefers_x11(false, true));
+    }
+
+    #[test]
+    fn extra_files_must_be_data_inside_archipelago_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ap = tmp.path().join("Archipelago");
+        let jsons = ap.join("sm64hack_jsons/custom_jsons");
+        std::fs::create_dir_all(&jsons).unwrap();
+        std::fs::write(jsons.join("starRevenge4.9.json"), "{}").unwrap();
+        std::fs::write(ap.join("evil.py"), "").unwrap();
+        std::fs::write(tmp.path().join("outside.json"), "{}").unwrap();
+        assert_eq!(
+            super::extra_rel_path(&ap, &jsons.join("starRevenge4.9.json")).unwrap(),
+            "sm64hack_jsons/custom_jsons/starRevenge4.9.json"
+        );
+        assert!(super::extra_rel_path(&ap, &ap.join("evil.py")).is_err());
+        assert!(super::extra_rel_path(&ap, &tmp.path().join("outside.json"))
+            .unwrap_err()
+            .contains("isn't inside your Archipelago folder"));
     }
 
     #[test]

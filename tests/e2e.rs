@@ -54,6 +54,8 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
         published,
         Some(YamlInbox {
             players_dir: session.players_dir(),
+            worlds_dir: None,
+            extras_root: None,
             token: Some(token.clone()),
             on_received: None,
         }),

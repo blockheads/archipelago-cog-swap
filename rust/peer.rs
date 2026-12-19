@@ -5,6 +5,9 @@
 //! - `file <hash> <offset>` -> `1` + raw bytes from offset, or `0`
 //! - `zfile <hash> <offset>` -> `1` + u64_le(compressed_size) + zstd bytes, or `2` (use `file`), or `0`
 //! - `upload_yaml <token> <size> <filename>\n<yaml bytes>` -> `1` + JSON `{"saved": "..."}` or `0` + error message
+//! - `upload_world <token> <size> <filename>\n<.apworld bytes>` -> `1` + JSON `{"saved": "...", "kept_existing": bool}` or `0` + error
+//! - `upload_extra <token> <size> <relpath>\n<bytes>` -> same reply as `upload_world`; saved at
+//!   `<relpath>` inside the host's Archipelago folder (e.g. `sm64hack_jsons/custom_jsons/x.json`)
 //! - `tunnel <token>\n` -> `1` + raw bidirectional TCP tunnel to host's local Archipelago MultiServer, or `0`
 use crate::{files, pack::Pack, store::Store, Error, Result};
 use iroh::{
@@ -28,6 +31,37 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 const ALPN: &[u8] = b"acs/1";
 const STREAMS: usize = 8;
 const MAX_YAML_BYTES: u64 = 512 * 1024;
+const MAX_WORLD_BYTES: u64 = 512 << 20;
+const MAX_EXTRA_BYTES: u64 = 64 << 20;
+/// Extra files may be data only: anything Archipelago or the OS could run is refused.
+const BLOCKED_EXTRA_EXTS: &[&str] = &[
+    "py", "pyc", "pyd", "pyw", "pyz", "pth", "apworld", "so", "dll", "dylib", "exe", "com", "bat",
+    "cmd", "ps1", "sh", "msi", "scr", "lnk", "jar", "appimage", "desktop", "app",
+];
+
+/// Checks a friend-sent extra file path (relative to the Archipelago folder, `/`-separated).
+pub fn check_extra_path(rel: &str) -> Result<()> {
+    files::relative(rel)?;
+    let ext = rel
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.rsplit_once('.'))
+        .map(|(_, e)| files::fold(e))
+        .unwrap_or_default();
+    if ext.is_empty() || BLOCKED_EXTRA_EXTS.contains(&ext.as_str()) {
+        return Err(Error::new(
+            "blocked_file",
+            format!("{rel}: only data files (like .json) can be sent, not programs."),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum UploadKind {
+    World,
+    Extra,
+}
 
 /// Parsed shareable room code (`<iroh_endpoint_id>` or `<iroh_endpoint_id>:<token>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +174,11 @@ pub type YamlCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 /// Auto-accept YAML inbox on the host.
 pub struct YamlInbox {
     pub players_dir: PathBuf,
+    /// Where friends' `.apworld`s are saved (the host's `custom_worlds`); `None` refuses them.
+    pub worlds_dir: Option<PathBuf>,
+    /// The host's Archipelago folder, where friends' extra data files (e.g. a romhack's .json)
+    /// land at the same relative path; `None` refuses them.
+    pub extras_root: Option<PathBuf>,
     pub token: Option<String>,
     pub on_received: Option<YamlCallback>,
 }
@@ -237,6 +276,21 @@ impl Handler {
         if let Some(after_cmd) = request.strip_prefix("tunnel") {
             let token = after_cmd.trim();
             return self.handle_tunnel(send, recv, rest, token).await;
+        }
+
+        for (prefix, kind) in [
+            ("upload_world ", UploadKind::World),
+            ("upload_extra ", UploadKind::Extra),
+        ] {
+            if let Some(after_cmd) = request.strip_prefix(prefix) {
+                let mut parts = after_cmd.splitn(3, ' ');
+                let token = parts.next().unwrap_or("");
+                let size = parts.next().and_then(|s| s.parse::<u64>().ok());
+                let filename = parts.next().unwrap_or("").trim();
+                return self
+                    .handle_upload_file(kind, send, recv, rest, token, filename, size)
+                    .await;
+            }
         }
 
         if let Some(after_cmd) = request.strip_prefix("upload_yaml ") {
@@ -409,6 +463,101 @@ impl Handler {
         }
 
         let resp = serde_json::json!({"saved": filename, "bytes": expected_size});
+        send.write_all(b"1").await.map_err(failure)?;
+        send.write_all(&serde_json::to_vec(&resp)?)
+            .await
+            .map_err(failure)?;
+        send.finish().map_err(failure)?;
+        Ok(())
+    }
+
+    /// Saves a friend's `.apworld` into the host's `custom_worlds` (so their game can be
+    /// generated, and the host reshares it with everyone), or an extra data file at the same
+    /// relative path in the host's Archipelago folder. Never replaces a host file: if one
+    /// already exists there, the host's copy is kept.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_upload_file(
+        &self,
+        kind: UploadKind,
+        mut send: iroh::endpoint::SendStream,
+        mut recv: iroh::endpoint::RecvStream,
+        mut body: Vec<u8>,
+        token: &str,
+        filename: &str,
+        size: Option<u64>,
+    ) -> Result<()> {
+        let reject = |mut send: iroh::endpoint::SendStream, msg: String| async move {
+            let _ = send.write_all(b"0").await;
+            let _ = send.write_all(msg.as_bytes()).await;
+            let _ = send.finish();
+            Ok(())
+        };
+        let Some(inbox) = &self.0.inbox else {
+            return reject(send, "This host is not accepting uploads.".into()).await;
+        };
+        let (dir, max) = match kind {
+            UploadKind::World => (&inbox.worlds_dir, MAX_WORLD_BYTES),
+            UploadKind::Extra => (&inbox.extras_root, MAX_EXTRA_BYTES),
+        };
+        let Some(dir) = dir else {
+            return reject(send, "This host is not accepting these uploads.".into()).await;
+        };
+        if let Some(expected) = &inbox.token {
+            if token != expected {
+                return reject(send, "Invalid room token.".into()).await;
+            }
+        }
+        let name_ok = match kind {
+            UploadKind::World => {
+                files::safe_filename(filename).is_ok()
+                    && files::fold(filename).ends_with(".apworld")
+            }
+            UploadKind::Extra => check_extra_path(filename).is_ok(),
+        };
+        if !name_ok {
+            return reject(send, format!("Refused file: {filename}")).await;
+        }
+        let Some(expected_size) = size.filter(|s| *s > 0 && *s <= max) else {
+            return reject(send, "Invalid file size.".into()).await;
+        };
+        let mut buf = [0u8; 64 << 10];
+        while (body.len() as u64) < expected_size {
+            match recv.read(&mut buf).await.map_err(failure)? {
+                Some(n) => body.extend_from_slice(&buf[..n]),
+                None => break,
+            }
+            if (body.len() as u64) > expected_size {
+                return reject(send, "Upload exceeded declared size.".into()).await;
+            }
+        }
+        if body.len() as u64 != expected_size
+            || (kind == UploadKind::World && !body.starts_with(b"PK"))
+        {
+            return reject(send, "Incomplete or invalid upload.".into()).await;
+        }
+
+        let dest = filename.split('/').fold(dir.clone(), |p, c| p.join(c));
+        let kept_existing = dest.exists();
+        if !kept_existing {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            files::write_atomic(&dest, &body)?;
+            crate::say(
+                "world_received",
+                &format!(
+                    "Auto-accepted {} ({}) -> {}",
+                    filename,
+                    crate::size(expected_size),
+                    dest.display()
+                ),
+                serde_json::json!({"file": filename, "size": expected_size, "path": dest}),
+            );
+            if let Some(cb) = &inbox.on_received {
+                cb(filename, &dest);
+            }
+        }
+        let resp = serde_json::json!({"saved": filename, "kept_existing": kept_existing});
         send.write_all(b"1").await.map_err(failure)?;
         send.write_all(&serde_json::to_vec(&resp)?)
             .await
@@ -887,14 +1036,72 @@ pub fn upload_yaml(
         })
         .ok_or_else(|| Error::new("invalid_path", "Could not determine YAML filename."))?;
     files::safe_filename(&filename)?;
-    let tok = code.token.as_deref().unwrap_or("-");
+    send_upload(code, direct, "upload_yaml", &filename, &bytes)?;
+    Ok(filename)
+}
 
+/// Sends a friend's `.apworld` to the host, which saves it into its `custom_worlds` (unless it
+/// already has a file of that name) and shares it with everyone. Returns `true` if the host
+/// already had one and kept its own.
+pub fn upload_world(code: &RoomCode, direct: Option<SocketAddr>, path: &Path) -> Result<bool> {
+    let bytes = std::fs::read(path)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_WORLD_BYTES {
+        return Err(Error::new(
+            "invalid_apworld",
+            format!("{} is empty or too large.", path.display()),
+        ));
+    }
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| Error::new("invalid_path", "Could not determine .apworld filename."))?;
+    files::safe_filename(&filename)?;
+    let reply = send_upload(code, direct, "upload_world", &filename, &bytes)?;
+    Ok(serde_json::from_slice::<serde_json::Value>(&reply)
+        .ok()
+        .and_then(|v| v.get("kept_existing").and_then(|k| k.as_bool()))
+        .unwrap_or(false))
+}
+
+/// Sends an extra data file (e.g. a romhack's `.json`) to the host, which saves it at `rel`
+/// (a `/`-separated path relative to its Archipelago folder) unless it already has that file.
+/// Returns `true` if the host kept its existing copy.
+pub fn upload_extra(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    path: &Path,
+    rel: &str,
+) -> Result<bool> {
+    check_extra_path(rel)?;
+    let bytes = std::fs::read(path)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_EXTRA_BYTES {
+        return Err(Error::new(
+            "invalid_file",
+            format!("{} is empty or larger than 64 MB.", path.display()),
+        ));
+    }
+    let reply = send_upload(code, direct, "upload_extra", rel, &bytes)?;
+    Ok(serde_json::from_slice::<serde_json::Value>(&reply)
+        .ok()
+        .and_then(|v| v.get("kept_existing").and_then(|k| k.as_bool()))
+        .unwrap_or(false))
+}
+
+/// One `<cmd> <token> <size> <filename>\n<bytes>` request; returns the host's JSON reply.
+fn send_upload(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    cmd: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let tok = code.token.as_deref().unwrap_or("-");
     runtime()?.block_on(async {
         let (endpoint, conn) = connect(&code.endpoint_id, direct).await?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(failure)?;
-        let header = format!("upload_yaml {tok} {} {filename}\n", bytes.len());
+        let header = format!("{cmd} {tok} {} {filename}\n", bytes.len());
         send.write_all(header.as_bytes()).await.map_err(failure)?;
-        send.write_all(&bytes).await.map_err(failure)?;
+        send.write_all(bytes).await.map_err(failure)?;
         send.finish().map_err(failure)?;
 
         let reply = recv.read_to_end(64 << 10).await.map_err(failure)?;
@@ -902,13 +1109,13 @@ pub fn upload_yaml(
         endpoint.close().await;
 
         if reply.first() == Some(&b'1') {
-            Ok(filename)
+            Ok(reply[1..].to_vec())
         } else {
             let reason = String::from_utf8_lossy(reply.get(1..).unwrap_or_default()).into_owned();
             Err(Error::new(
                 "upload_rejected",
                 if reason.is_empty() {
-                    "Host rejected YAML upload.".into()
+                    format!("Host rejected {filename}.")
                 } else {
                     reason
                 },
@@ -1151,10 +1358,13 @@ mod tests {
             files: file_map.clone(),
             cache_dir: cache_dir.clone(),
         };
+        let host_ap = tmp.path().join("HostArchipelago");
         let state = SharedState::new(
             published,
             Some(YamlInbox {
                 players_dir: players_dir.clone(),
+                worlds_dir: Some(host_ap.join("custom_worlds")),
+                extras_root: Some(host_ap.clone()),
                 token: Some(token.clone()),
                 on_received: None,
             }),
@@ -1216,6 +1426,36 @@ mod tests {
             token: Some("wrongtoken".into()),
         };
         assert!(upload_yaml(&bad_code, Some(direct), &client_yaml, None).is_err());
+
+        // 4b. Friend's .apworld and extra data file (e.g. a romhack .json) auto-sync to the host.
+        let world = tmp.path().join("sm64hacks.apworld");
+        std::fs::write(&world, b"PK\x03\x04 friend world").unwrap();
+        assert!(!upload_world(&code, Some(direct), &world).unwrap());
+        assert_eq!(
+            std::fs::read(host_ap.join("custom_worlds/sm64hacks.apworld")).unwrap(),
+            b"PK\x03\x04 friend world"
+        );
+        let json = tmp.path().join("starRevenge4.9.json");
+        std::fs::write(&json, b"{\"Course 1\": {}}").unwrap();
+        let rel = "sm64hack_jsons/custom_jsons/starRevenge4.9.json";
+        assert!(!upload_extra(&code, Some(direct), &json, rel).unwrap());
+        assert_eq!(
+            std::fs::read(host_ap.join(rel)).unwrap(),
+            b"{\"Course 1\": {}}"
+        );
+        // The host's existing files are never replaced.
+        std::fs::write(&json, b"{}").unwrap();
+        assert!(upload_extra(&code, Some(direct), &json, rel).unwrap());
+        assert_eq!(
+            std::fs::read(host_ap.join(rel)).unwrap(),
+            b"{\"Course 1\": {}}"
+        );
+        // Programs and path tricks are refused, and the token is checked.
+        assert!(upload_extra(&code, Some(direct), &json, "custom_worlds/evil.py").is_err());
+        assert!(upload_extra(&code, Some(direct), &json, "../escape.json").is_err());
+        assert!(send_upload(&code, Some(direct), "upload_extra", "evil.dll", b"x").is_err());
+        assert!(!host_ap.join("evil.dll").exists());
+        assert!(upload_world(&bad_code, Some(direct), &world).is_err());
 
         // 5. Bidirectional TCP tunnel over iroh (simulating Archipelago MultiServer!)
         let mock_ap_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
