@@ -674,6 +674,26 @@ def _slot_file_key(name: str) -> str:
     return safe.replace(" ", "_").casefold()
 
 
+def _patch_owner(filename: str, player_names: set[str]) -> str | None:
+    """Which player an Archipelago output file belongs to.
+
+    Files are named `AP_<seed>_P<n>_<file-safe name><anything>`: some worlds add a suffix after
+    the name (`..._P2_bighass_SHAR_0.6.8.apshar`). The longest matching player name wins, so
+    "bob" does not claim "bob_2"'s file.
+    """
+    parts = filename.split("_", 3)
+    if len(parts) < 4 or parts[0] != "AP" or not parts[2][1:].isdigit():
+        return None
+    rest = _slot_file_key(parts[3])
+    best: str | None = None
+    for name in player_names:
+        key = _slot_file_key(name)
+        if rest == key or (rest.startswith(key) and rest[len(key)] in "_."):
+            if best is None or len(key) > len(_slot_file_key(best)):
+                best = name
+    return best
+
+
 def _find_generator_binary(ap_root: Path) -> Path | None:
     """Locates a frozen Archipelago / MultiworldGG generator executable inside `ap_root`."""
     for name in (
@@ -1257,7 +1277,6 @@ def _run_cog_swap_frozen(
     old_slots = extract_slot_info(old_multidata)
     old_by_name = {name: (slot, game) for slot, (name, game) in old_slots.items()}
     old_checks_map = old_save.get("location_checks", {})
-    old_recv_map = old_save.get("received_items", {})
     old_locs_map = old_multidata.get("locations", {})
     old_slot_data_map = old_multidata.get("slot_data", {})
 
@@ -1277,60 +1296,74 @@ def _run_cog_swap_frozen(
                 old_slot_to_new[old_by_name[pname][0]] = new_slot
                 continuing_new_slots.add(new_slot)
 
-        # Preserve continuing players' checked locations & already-received item counts
-        checked_by_new: dict[int, set[int]] = {}
-        received_counts: dict[int, Counter[int]] = {}
-        for old_slot, new_slot in old_slot_to_new.items():
-            checked_by_new[new_slot] = set(old_checks_map.get((0, old_slot), set()))
-            counts: Counter[int] = Counter()
-            recv_list = (
-                old_recv_map.get((0, old_slot, True))
-                if (0, old_slot, True) in old_recv_map
-                else old_recv_map.get((0, old_slot), [])
-            )
-            for ni in recv_list or []:
-                counts[int(ni[0])] += 1
-            received_counts[new_slot] = counts
+        # Continuing players keep the world they were generated with. Their location ids,
+        # remaining items, slot_data, start inventory and patch all come from the old multidata,
+        # because worlds bake per-seed choices into several of those at once (e.g. Simpsons Hit
+        # and Run puts its random card locations and a seed ID in slot_data *and* the patch):
+        # mixing old and freshly generated pieces crashes or desyncs the game.
+        # Only joining/swapped players take locations and items from the fresh generation.
+        checked_by_new: dict[int, set[int]] = {
+            new_slot: set(old_checks_map.get((0, old_slot), set()))
+            for old_slot, new_slot in old_slot_to_new.items()
+        }
 
-        # Build open locations list (ordered by fresh_md spheres so early spheres stay accessible)
+        # Early spheres first, so progression stays reachable.
         fresh_locs = fresh_md.get("locations", {})
         sphere_order: dict[tuple[int, int], int] = {}
-        for idx, sphere in enumerate(fresh_md.get("spheres", [])):
-            if isinstance(sphere, dict):
+        for md, slot_map in ((fresh_md, None), (old_multidata, old_slot_to_new)):
+            for idx, sphere in enumerate(md.get("spheres", [])):
+                if not isinstance(sphere, dict):
+                    continue
                 for s_slot, loc_ids in sphere.items():
+                    slot_i = int(s_slot) if slot_map is None else slot_map.get(int(s_slot))
+                    if slot_i is None or (slot_map is None and slot_i in continuing_new_slots):
+                        continue
                     for lid in loc_ids:
-                        sphere_order.setdefault((int(s_slot), int(lid)), idx)
+                        sphere_order.setdefault((slot_i, int(lid)), idx)
 
         open_locations: list[tuple[int, int]] = []
         raw_pool: list[BalanceItem] = []
         filler_templates: dict[int, list[BalanceItem]] = {s: [] for s in new_slots}
 
+        # Joining/swapped players: fresh locations, and every fresh item meant for them.
         for loc_slot, loc_map in fresh_locs.items():
             loc_slot_i = int(loc_slot)
             for loc_id, (item_id, dest_slot, flags) in loc_map.items():
-                loc_id_i = int(loc_id)
-                item_id_i = int(item_id)
                 dest_i = int(dest_slot)
-                flags_i = int(flags)
                 ai = BalanceItem(
-                    item_id=item_id_i,
-                    name=f"item_{item_id_i}",
+                    item_id=int(item_id),
+                    name=f"item_{int(item_id)}",
                     player=dest_i,
-                    flags=flags_i,
+                    flags=int(flags),
                 )
-                if flags_i == FLAG_FILLER:
+                if int(flags) == FLAG_FILLER:
                     filler_templates.setdefault(dest_i, []).append(ai)
-
-                # Keep item in remaining pool unless the destination continuing player already has it
-                if dest_i in received_counts and received_counts[dest_i][item_id_i] > 0:
-                    received_counts[dest_i][item_id_i] -= 1
-                else:
+                if dest_i not in continuing_new_slots:
                     raw_pool.append(ai)
+                if loc_slot_i not in continuing_new_slots:
+                    open_locations.append((loc_slot_i, int(loc_id)))
 
-                if loc_slot_i not in continuing_new_slots or loc_id_i not in checked_by_new.get(
-                    loc_slot_i, set()
-                ):
-                    open_locations.append((loc_slot_i, loc_id_i))
+        # Continuing players: their unchecked old locations, and the items still waiting for
+        # them at any unchecked old location (items at checked locations were already sent).
+        for old_slot, loc_map in old_locs_map.items():
+            old_slot_i = int(old_slot)
+            old_checked = set(old_checks_map.get((0, old_slot_i), set()))
+            new_loc_slot = old_slot_to_new.get(old_slot_i)
+            for loc_id, (item_id, dest_slot, flags) in loc_map.items():
+                if int(loc_id) in old_checked:
+                    continue
+                new_dest = old_slot_to_new.get(int(dest_slot))
+                if new_dest is not None:
+                    raw_pool.append(
+                        BalanceItem(
+                            item_id=int(item_id),
+                            name=f"item_{int(item_id)}",
+                            player=new_dest,
+                            flags=int(flags),
+                        )
+                    )
+                if new_loc_slot is not None:
+                    open_locations.append((new_loc_slot, int(loc_id)))
 
         def _make_filler(slot: int) -> BalanceItem:
             cands = filler_templates.get(slot)
@@ -1419,11 +1452,15 @@ def _run_cog_swap_frozen(
                 new_slot_data[new_slot] = copy.deepcopy(old_slot_data_map[old_slot])
         new_multidata["slot_data"] = new_slot_data
 
-        # Add any overflow items to precollected_items + save overflow grant
+        # Start inventories (continuing players keep theirs), plus any overflow grants
         precollected = {
             int(s): list(new_multidata.get("precollected_items", {}).get(s, []))
             for s in new_slots
         }
+        old_precollected = old_multidata.get("precollected_items", {})
+        for old_slot, new_slot in old_slot_to_new.items():
+            if old_slot in old_precollected:
+                precollected[new_slot] = list(old_precollected[old_slot])
         for ov in balanced.overflow_granted:
             precollected.setdefault(int(ov.player), []).append(int(ov.item_id))
         new_multidata["precollected_items"] = precollected
@@ -1448,23 +1485,26 @@ def _run_cog_swap_frozen(
 
         # Keep existing patches for continuing players; extract fresh patches for joining/swapped
         patches_dir = out_dir / "patches"
-        continuing_names = {_slot_file_key(s.name) for s in diff.continuing}
+        continuing_names = {s.name for s in diff.continuing}
+        all_names = continuing_names | {s.name for s in diff.active} | set(old_by_name)
+
+        def _is_continuing_patch(p: Path) -> bool:
+            return _patch_owner(p.name, all_names) in continuing_names
+
         existing_continuing: dict[str, bytes] = {}
         if patches_dir.is_dir():
             for p in patches_dir.iterdir():
-                if p.is_file():
-                    parts = p.stem.split("_", 3)
-                    if len(parts) == 4 and parts[0] == "AP" and _slot_file_key(parts[3]) in continuing_names:
-                        existing_continuing[p.name] = p.read_bytes()
+                if p.is_file() and _is_continuing_patch(p):
+                    existing_continuing[p.name] = p.read_bytes()
             shutil.rmtree(patches_dir)
         patches_dir.mkdir(parents=True, exist_ok=True)
         _extract_patches_from_zip(zip_path, patches_dir)
-        # Restore continuing players' original patches (removing their newly generated duplicates)
+        # Continuing players never use a freshly generated patch: it belongs to a world they
+        # are not playing.
+        for p in list(patches_dir.iterdir()):
+            if _is_continuing_patch(p):
+                p.unlink()
         if existing_continuing:
-            for p in list(patches_dir.iterdir()):
-                parts = p.stem.split("_", 3)
-                if len(parts) == 4 and parts[0] == "AP" and _slot_file_key(parts[3]) in continuing_names:
-                    p.unlink()
             for fname, data in existing_continuing.items():
                 (patches_dir / fname).write_bytes(data)
 

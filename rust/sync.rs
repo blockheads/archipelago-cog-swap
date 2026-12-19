@@ -2,7 +2,7 @@
 //! and optionally watch for `/cog-swap` epoch bumps.
 use crate::{
     deploy::{DeployReport, Target},
-    pack::{slot_file_key, Entry, FileKind, Pack},
+    pack::{patch_is_for_slot, Entry, FileKind, Pack},
     peer::{self, RoomCode},
     store::Store,
     Result,
@@ -29,13 +29,13 @@ pub struct SyncSummary {
 /// - Always includes all `ApWorld` and `Template` entries.
 /// - Includes `Patch` entries matching `slot_name` (or all patches if `slot_name` is unset).
 pub fn select_entries<'a>(pack: &'a Pack, slot_name: Option<&str>) -> Vec<&'a Entry> {
-    let wanted_slot = slot_name.map(slot_file_key);
+    let wanted_slot = slot_name;
     pack.files
         .iter()
         .filter(|e| match e.kind {
             FileKind::ApWorld | FileKind::Template => true,
             FileKind::Patch => match (&wanted_slot, &e.slot_name) {
-                (Some(w), Some(s)) => slot_file_key(s) == *w,
+                (Some(w), Some(s)) => patch_is_for_slot(s, w),
                 _ => true,
             },
         })
@@ -194,7 +194,7 @@ fn pack_fingerprint(pack: &Pack) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack::{RoomInfo, SCHEMA};
+    use crate::pack::{slot_file_key, RoomInfo, SCHEMA};
 
     #[test]
     fn patch_for_player_with_space_in_name_is_selected() {
@@ -222,6 +222,11 @@ mod tests {
                     Some("Bob"),
                     FileKind::Patch,
                 ),
+                entry(
+                    "acs_patches/AP_636_P3_bighass_SHAR_0.6.8.apshar",
+                    Some("bighass_SHAR_0.6.8"),
+                    FileKind::Patch,
+                ),
             ],
         };
         let picked: Vec<&str> = select_entries(&pack, Some("John Mon"))
@@ -236,5 +241,13 @@ mod tests {
             ]
         );
         assert_eq!(slot_file_key("Who? Me"), slot_file_key("Who_Me"));
+        // A world-specific suffix after the player name still matches that player only.
+        let picked: Vec<&str> = select_entries(&pack, Some("bighass"))
+            .iter()
+            .filter(|e| e.kind == FileKind::Patch)
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(picked, ["acs_patches/AP_636_P3_bighass_SHAR_0.6.8.apshar"]);
+        assert!(!patch_is_for_slot("bighass_SHAR_0.6.8", "big"));
     }
 }

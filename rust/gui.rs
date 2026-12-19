@@ -6,7 +6,7 @@ use archipelago_cog_swap::{
     engine::{CogSwapReport, EngineRunner},
     files::fold,
     host::{self, HostSession, StagedYaml},
-    pack::{slot_file_key, FileKind, Pack, PlayerSummary},
+    pack::{patch_is_for_slot, FileKind, Pack, PlayerSummary},
     peer::{self, PeerServer, PeerTunnel, RoomCode, SharedState, YamlInbox},
     server::{ServerConfig, ServerSupervisor},
     store::Store,
@@ -637,10 +637,10 @@ impl App {
         }
         let wanted = self.slot_str.trim();
         if !wanted.is_empty() {
-            if let Some((_, p)) = patches.iter().find(|(s, _)| {
-                s.as_deref()
-                    .is_some_and(|n| slot_file_key(n) == slot_file_key(wanted))
-            }) {
+            if let Some((_, p)) = patches
+                .iter()
+                .find(|(s, _)| s.as_deref().is_some_and(|n| patch_is_for_slot(n, wanted)))
+            {
                 return Some(p.clone());
             }
         }

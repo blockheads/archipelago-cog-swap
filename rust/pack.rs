@@ -167,6 +167,14 @@ pub fn slot_file_key(name: &str) -> String {
     crate::files::fold(&safe)
 }
 
+/// Whether a patch whose filename names `entry_slot` belongs to the player `wanted`. Some worlds
+/// add a suffix after the player name (`..._P2_bighass_SHAR_0.6.8.apshar`), so a `_`-separated
+/// prefix match counts too.
+pub fn patch_is_for_slot(entry_slot: &str, wanted: &str) -> bool {
+    let (have, want) = (slot_file_key(entry_slot), slot_file_key(wanted));
+    !want.is_empty() && (have == want || have.starts_with(&format!("{want}_")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
