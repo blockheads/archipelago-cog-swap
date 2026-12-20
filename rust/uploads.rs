@@ -1,7 +1,8 @@
-//! Authenticated friends can stage game dependencies. Only the host can
-//! promote them into an AP install, where .apworld files execute Python.
+//! Authenticated friends can stage game dependencies. Hosts can opt into
+//! automatic installation for trusted rooms. APWorlds execute Python.
 use crate::{files, Error, Result};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Cursor,
     path::{Path, PathBuf},
@@ -121,7 +122,27 @@ fn inbox(players: &Path) -> Result<PathBuf> {
         .join(".acs-inbox"))
 }
 
-pub(crate) fn receive(players: &Path, rel: &str, body: &[u8]) -> Result<(PathBuf, bool)> {
+fn install_path(root: &Path, kind: Kind, rel: &str) -> Result<PathBuf> {
+    match kind {
+        Kind::World => files::checked_join(root, &format!("custom_worlds/{rel}")),
+        Kind::Data => files::checked_join(root, rel),
+        Kind::Yaml => Err(Error::new("invalid_file", "YAMLs are managed in Players.")),
+    }
+}
+
+pub(crate) struct Receipt {
+    pub path: PathBuf,
+    pub kept_existing: bool,
+    pub pending: bool,
+}
+
+pub(crate) fn receive(
+    players: &Path,
+    root: &Path,
+    trust_uploads: bool,
+    rel: &str,
+    body: &[u8],
+) -> Result<Receipt> {
     let kind = classify(rel)?;
     validate(kind, rel, body)?;
     if kind == Kind::Yaml {
@@ -136,16 +157,44 @@ pub(crate) fn receive(players: &Path, rel: &str, body: &[u8]) -> Result<(PathBuf
                 ));
             }
             files::write_atomic(&dest, body)?;
-            Ok((dest, false))
-        } else {
-            let kept = files::write_new(&dest, body)?;
-            Ok((dest, kept))
+            return Ok(Receipt {
+                path: dest,
+                kept_existing: false,
+                pending: false,
+            });
         }
-    } else {
-        let dest = files::checked_join(&inbox(players)?, rel)?;
-        let kept = files::write_new(&dest, body)?;
-        Ok((dest, kept))
+        let kept_existing = files::write_new(&dest, body)?;
+        return Ok(Receipt {
+            path: dest,
+            kept_existing,
+            pending: false,
+        });
     }
+    // An already installed dependency needs no new approval on the next YAML.
+    let installed = install_path(root, kind, rel);
+    if let Ok(path) = &installed {
+        if path.is_file()
+            && fs::metadata(path)?.len() == body.len() as u64
+            && fs::read(path)? == body
+        {
+            return Ok(Receipt {
+                path: path.clone(),
+                kept_existing: true,
+                pending: false,
+            });
+        }
+    }
+    let path = if trust_uploads {
+        installed?
+    } else {
+        files::checked_join(&inbox(players)?, rel)?
+    };
+    let kept_existing = files::write_new(&path, body)?;
+    Ok(Receipt {
+        path,
+        kept_existing,
+        pending: !trust_uploads,
+    })
 }
 
 pub fn pending(players: &Path) -> Result<Vec<String>> {
@@ -159,14 +208,12 @@ pub fn pending(players: &Path) -> Result<Vec<String>> {
 /// file of the same name must be resolved manually, never silently overwritten.
 pub fn review(players: &Path, ap_root: &Path, rel: &str, accept: bool) -> Result<()> {
     let kind = classify(rel)?;
-    let target = match kind {
-        Kind::World => format!("custom_worlds/{rel}"),
-        Kind::Data => rel.to_owned(),
-        Kind::Yaml => return Err(Error::new("invalid_file", "YAMLs are managed in Players.")),
-    };
+    if kind == Kind::Yaml {
+        return Err(Error::new("invalid_file", "YAMLs are managed in Players."));
+    }
     let source = files::checked_join(&inbox(players)?, rel)?;
     if accept {
-        let dest = files::checked_join(ap_root, &target)?;
+        let dest = install_path(ap_root, kind, rel)?;
         let bytes = fs::read(&source)?;
         validate(kind, rel, &bytes)?;
         files::write_new(&dest, &bytes)?;
@@ -200,6 +247,74 @@ pub fn data_path(root: &Path, file: &Path) -> Result<String> {
     Ok(rel)
 }
 
+/// Match only the selected YAML's game. Never collect a whole data folder,
+/// guess between two matching files or follow a path supplied by a YAML.
+pub fn matching_dependencies(
+    ap: &crate::ap_env::ApEnv,
+    game: &str,
+    yaml: &str,
+) -> BTreeMap<String, PathBuf> {
+    let mut jobs = BTreeMap::new();
+    if let Some(world) = crate::ap_env::find_apworld_for_game(&ap.custom_worlds, game) {
+        if let Some(name) = world.file_name().and_then(|n| n.to_str()) {
+            if matches!(classify(name), Ok(Kind::World)) {
+                jobs.insert(name.to_owned(), world);
+            }
+        }
+    }
+    if game == "SM64 Romhack" {
+        if let Some((rel, file)) = sm64_json(&ap.root, yaml) {
+            jobs.insert(rel, file);
+        }
+    }
+    jobs
+}
+
+// SM64 Romhack appends .json and searches custom_jsons recursively. Its
+// downloaded_jsons cache is managed by the world itself.
+fn sm64_json(root: &Path, yaml: &str) -> Option<(String, PathBuf)> {
+    const DIR: &str = "sm64hack_jsons/custom_jsons";
+    let mut in_game = false;
+    let mut filename = None;
+    for line in yaml.lines() {
+        let text = line.split('#').next()?.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            in_game = text
+                .strip_suffix(':')
+                .is_some_and(|key| key.trim_matches(['"', '\'']) == "SM64 Romhack");
+        } else if in_game {
+            if let Some(value) = text.strip_prefix("json_file:") {
+                let value = value.trim().trim_matches(['"', '\'']);
+                if filename.is_some()
+                    || value.is_empty()
+                    || value.starts_with(['*', '&', '!', '[', '{', '.'])
+                {
+                    return None;
+                }
+                files::safe_filename(value).ok()?;
+                filename = Some(value);
+            }
+        }
+    }
+    let name = filename?;
+    let name = if name.to_ascii_lowercase().ends_with(".json") {
+        name.to_owned()
+    } else {
+        format!("{name}.json")
+    };
+    let dir = files::checked_join(root, DIR).ok()?;
+    let mut matches = files::walk(&dir)
+        .ok()?
+        .into_iter()
+        .filter(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&name)));
+    let (sub, path) = matches.next()?;
+    let rel = format!("{DIR}/{sub}");
+    (matches.next().is_none() && matches!(classify(&rel), Ok(Kind::Data))).then_some((rel, path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,9 +323,30 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let players = tmp.path().join("Players");
         let first = b"name: Blue Fox\ngame: Civilization VI\n";
-        receive(&players, "player.yaml", first).unwrap();
-        assert!(receive(&players, "player.yaml", b"name: Steel\ngame: Factorio\n").is_err());
+        receive(&players, tmp.path(), false, "player.yaml", first).unwrap();
+        assert!(receive(
+            &players,
+            tmp.path(),
+            false,
+            "player.yaml",
+            b"name: Steel\ngame: Factorio\n"
+        )
+        .is_err());
         assert_eq!(fs::read(players.join("player.yaml")).unwrap(), first);
+    }
+
+    #[test]
+    fn ambiguous_or_unrelated_game_data_is_never_inferred() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("sm64hack_jsons/custom_jsons");
+        fs::create_dir_all(dir.join("backup")).unwrap();
+        fs::write(dir.join("map.json"), b"{}").unwrap();
+        assert!(sm64_json(root, "Some other game:\n  json_file: map").is_none());
+        assert!(sm64_json(root, "SM64 Romhack:\n  json_file: ../map").is_none());
+        assert!(sm64_json(root, "SM64 Romhack:\n  json_file: map.json").is_some());
+        fs::write(dir.join("backup/map.json"), b"{}").unwrap();
+        assert!(sm64_json(root, "SM64 Romhack:\n  json_file: map.json").is_none());
     }
 
     #[cfg(unix)]
@@ -223,10 +359,10 @@ mod tests {
         let root = tmp.path().join("Archipelago");
         fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("maps")).unwrap();
-        receive(&players, "maps/sample.json", b"{}").unwrap();
+        receive(&players, &root, false, "maps/sample.json", b"{}").unwrap();
         assert!(review(&players, &root, "maps/sample.json", true).is_err());
         std::os::unix::fs::symlink(&outside, inbox(&players).unwrap().join("other")).unwrap();
-        assert!(receive(&players, "other/sample.json", b"{}").is_err());
+        assert!(receive(&players, &root, false, "other/sample.json", b"{}").is_err());
         assert!(!outside.join("sample.json").exists());
     }
 }

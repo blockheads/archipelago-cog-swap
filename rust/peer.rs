@@ -5,7 +5,7 @@
 //! - `file <hash> <offset>` -> `1` + raw bytes from offset, or `0`
 //! - `zfile <hash> <offset>` -> `1` + u64_le(compressed_size) + zstd bytes, or `2` (use `file`), or `0`
 //! - `upload_yaml <token> <size> <filename>\n<yaml bytes>` -> `1` + JSON `{"saved": "..."}` or `0` + error message
-//! - upload_world and upload_extra stage token-authenticated dependencies for review.
+//! - upload_world and upload_extra submit token-authenticated dependencies.
 //! - `tunnel <token>\n` -> `1` + raw bidirectional TCP tunnel to host's local Archipelago MultiServer, or `0`
 use crate::{
     files,
@@ -143,9 +143,11 @@ impl Published {
 
 pub type YamlCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
-/// Host upload inbox. Only YAMLs go straight to Players/.
+/// Only a host that trusts everyone with the room token should enable automatic installation.
 pub struct YamlInbox {
     pub players_dir: PathBuf,
+    pub ap_root: PathBuf,
+    pub trust_uploads: bool,
     pub token: Option<String>,
     pub on_received: Option<YamlCallback>,
 }
@@ -188,20 +190,55 @@ impl SharedState {
         expected: &crate::pack::RoomInfo,
         players: Vec<crate::pack::PlayerSummary>,
     ) -> Result<bool> {
+        self.edit_published(|published| {
+            if &published.pack.room != expected
+                || !expected.same_slots(&players)
+                || expected.active_players == players
+            {
+                return false;
+            }
+            published.pack.room.active_players = players;
+            true
+        })
+    }
+
+    /// Publish a newly installed world immediately, without re-reading the session
+    /// or replacing a concurrently refreshed roster. Game data stays on the host.
+    fn share_world(&self, name: &str, file: &Path) -> Result<()> {
+        let (size, hash) = crate::hash::file(file)?;
+        let path = format!("custom_worlds/{name}");
+        self.edit_published(|published| {
+            let entry = crate::pack::Entry {
+                path,
+                hash: hash.clone(),
+                size,
+                kind: crate::pack::FileKind::ApWorld,
+                slot_name: None,
+            };
+            let files = &mut published.pack.files;
+            if files.contains(&entry) {
+                return false;
+            }
+            let pos = files.partition_point(|e| {
+                e.kind == crate::pack::FileKind::ApWorld && e.path < entry.path
+            });
+            files.insert(pos, entry);
+            published.files.insert(hash, file.to_owned());
+            true
+        })?;
+        Ok(())
+    }
+
+    fn edit_published(&self, edit: impl FnOnce(&mut Published) -> bool) -> Result<bool> {
         let mut inner = self.inner.write().unwrap();
-        if &inner.0.pack.room != expected
-            || !expected.same_slots(&players)
-            || expected.active_players == players
-        {
+        let mut published = inner.0.clone();
+        if !edit(&mut published) {
             return Ok(false);
         }
-        let mut pack = inner.0.pack.clone();
-        pack.room.active_players = players;
-        let json = serde_json::to_vec(&pack)?;
-        let gz = crate::pack::encode(&pack)?;
-        inner.0.pack = pack;
-        inner.1 = json;
-        inner.2 = gz;
+        published.pack.validate()?;
+        let json = serde_json::to_vec(&published.pack)?;
+        let gz = crate::pack::encode(&published.pack)?;
+        *inner = (published, json, gz);
         Ok(true)
     }
 
@@ -380,17 +417,25 @@ impl Handler {
                 return Err(Error::new("invalid_size", "Incomplete or oversized upload."));
             }
             let players = inbox.players_dir.clone();
+            let root = inbox.ap_root.clone();
+            let trust = inbox.trust_uploads;
             let filename = rel.to_owned();
-            let (dest, kept) = tokio::task::spawn_blocking(move || uploads::receive(&players, &filename, &body))
-                .await.map_err(failure)??;
-            if !kept {
+            let state = self.0.clone();
+            let receipt = tokio::task::spawn_blocking(move || {
+                let receipt = uploads::receive(&players, &root, trust, &filename, &body)?;
+                if kind == Kind::World && trust && !receipt.pending {
+                    state.share_world(&filename, &receipt.path)?;
+                }
+                Ok::<_, Error>(receipt)
+            }).await.map_err(failure)??;
+            if !receipt.kept_existing {
                 crate::say("file_received", &format!("Received {rel} ({})", crate::size(size)),
-                    serde_json::json!({"file":rel, "size":size, "path":dest}));
+                    serde_json::json!({"file":rel, "size":size, "path":receipt.path, "pending":receipt.pending}));
                 if let Some(cb) = &inbox.on_received {
-                    cb(rel, &dest);
+                    cb(rel, &receipt.path);
                 }
             }
-            Ok(serde_json::json!({"saved":rel, "bytes":size, "kept_existing":kept, "pending":kind != Kind::Yaml}))
+            Ok(serde_json::json!({"saved":rel, "bytes":size, "kept_existing":receipt.kept_existing, "pending":receipt.pending}))
         }.await;
         let reply = match result {
             Ok(json) => format!("1{json}"),
@@ -852,6 +897,37 @@ pub fn upload_yaml(
     yaml_path: &Path,
     remote_name: Option<&str>,
 ) -> Result<String> {
+    Ok(upload_player_files(
+        code,
+        direct,
+        yaml_path,
+        remote_name,
+        None,
+        false,
+        BTreeMap::new(),
+    )?
+    .uploaded)
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlayerUpload {
+    pub uploaded: String,
+    pub world: Option<PathBuf>,
+    pub dependencies: BTreeMap<String, UploadStatus>,
+    pub warnings: Vec<String>,
+}
+
+/// Resolve dependencies before staging the YAML. Older hosts may only accept
+/// YAMLs, so failures with optional, inferred files produce a visible warning.
+pub fn upload_player_files(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    yaml_path: &Path,
+    remote_name: Option<&str>,
+    auto: Option<&crate::ap_env::ApEnv>,
+    require_world: bool,
+    selected: BTreeMap<String, PathBuf>,
+) -> Result<PlayerUpload> {
     if !yaml_path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
@@ -877,17 +953,105 @@ pub fn upload_yaml(
         })
         .ok_or_else(|| Error::new("invalid_path", "Could not determine YAML filename."))?;
     files::safe_filename(&filename)?;
-    send_upload(code, direct, "upload_yaml", &filename, &bytes)?;
-    Ok(filename)
+    if uploads::classify(&filename)? != Kind::Yaml {
+        return Err(Error::new("invalid_yaml", "Use a .yaml or .yml filename."));
+    }
+    let mut report = PlayerUpload {
+        uploaded: filename,
+        world: None,
+        dependencies: BTreeMap::new(),
+        warnings: vec![],
+    };
+    if let Some(ap) = auto {
+        let yaml = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::new("invalid_yaml", "Expected a UTF-8 player YAML."))?;
+        let game = crate::host::parse_yaml_summary(yaml, &report.uploaded).1;
+        let jobs = uploads::matching_dependencies(ap, &game, yaml);
+        if require_world
+            && !jobs
+                .keys()
+                .any(|name| matches!(uploads::classify(name), Ok(Kind::World)))
+        {
+            return Err(Error::new("missing_world", format!("No unique matching custom world for {game}. Select it explicitly with push-file.")));
+        }
+        for (name, file) in jobs {
+            if selected.contains_key(&name) {
+                continue;
+            }
+            let world = uploads::classify(&name)? == Kind::World;
+            let status = if world && world_is_published(code, direct, &name, &file) {
+                Ok(UploadStatus {
+                    kept_existing: true,
+                    pending: false,
+                })
+            } else {
+                upload_file(code, direct, &file, &name)
+            };
+            match status {
+                Ok(status) => {
+                    if world {
+                        report.world = Some(file);
+                    }
+                    report.dependencies.insert(name, status);
+                }
+                Err(e) if !world || !require_world => report
+                    .warnings
+                    .push(format!("Could not auto-sync {name}. {e}")),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    for (name, file) in selected {
+        let status = upload_file(code, direct, &file, &name)?;
+        report.dependencies.insert(name, status);
+    }
+    send_upload(code, direct, "upload_yaml", &report.uploaded, &bytes)?;
+    Ok(report)
 }
 
-/// Stage an .apworld or game data for host review. Returns true on an identical retry.
+/// A previous sync may have installed this very world on the player machine.
+fn world_is_published(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    name: &str,
+    path: &Path,
+) -> bool {
+    let Ok(pack) = fetch_pack(code, direct) else {
+        return false;
+    };
+    let rel = format!("custom_worlds/{name}");
+    pack.files.iter().any(|e| {
+        e.kind == crate::pack::FileKind::ApWorld
+            && e.path == rel
+            && crate::hash::file(path).is_ok_and(|(size, hash)| e.size == size && e.hash == hash)
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UploadStatus {
+    pub kept_existing: bool,
+    pub pending: bool,
+}
+
+impl UploadStatus {
+    pub fn message(&self, rel: &str) -> String {
+        if self.pending {
+            format!("{rel} is awaiting host approval.")
+        } else if self.kept_existing {
+            format!("{rel} is already installed on the host.")
+        } else {
+            format!("Installed {rel} on the host.")
+        }
+    }
+}
+
+/// Submit an .apworld or a game data file, respecting the host's installation policy.
 pub fn upload_file(
     code: &RoomCode,
     direct: Option<SocketAddr>,
     path: &Path,
     rel: &str,
-) -> Result<bool> {
+) -> Result<UploadStatus> {
     let kind = uploads::classify(rel)?;
     let size = std::fs::metadata(path)?.len();
     let extension_matches = path
@@ -901,11 +1065,7 @@ pub fn upload_file(
         ));
     }
     let reply = send_upload(code, direct, kind.command(), rel, &std::fs::read(path)?)?;
-    Ok(
-        serde_json::from_slice::<serde_json::Value>(&reply)?["kept_existing"]
-            .as_bool()
-            .unwrap_or(false),
-    )
+    Ok(serde_json::from_slice(&reply)?)
 }
 
 /// One `<cmd> <token> <size> <filename>\n<bytes>` request; returns the host's JSON reply.
@@ -1190,6 +1350,8 @@ mod tests {
             published,
             Some(YamlInbox {
                 players_dir: players_dir.clone(),
+                ap_root: host_ap.clone(),
+                trust_uploads: false,
                 token: Some(token.clone()),
                 on_received: None,
             }),
@@ -1297,19 +1459,31 @@ mod tests {
         let w = "sm64hacks.apworld";
         assert!(upload_file(&bad_code, Some(direct), &world, w).is_err());
         assert!(send_upload(&code, Some(direct), "upload_world", w, b"PK\x03\x04 junk").is_err());
-        assert!(!upload_file(&code, Some(direct), &world, w).unwrap());
-        assert!(upload_file(&code, Some(direct), &world, w).unwrap());
+        let sent = upload_file(&code, Some(direct), &world, w).unwrap();
+        assert!(sent.pending && !sent.kept_existing);
+        assert!(
+            upload_file(&code, Some(direct), &world, w)
+                .unwrap()
+                .kept_existing
+        );
         assert!(!host_ap.join("custom_worlds").exists());
         assert_eq!(uploads::pending(&players_dir).unwrap(), vec![w]);
         uploads::review(&players_dir, &host_ap, w, true).unwrap();
         assert_eq!(
             std::fs::read(host_ap.join("custom_worlds").join(w)).unwrap(),
-            std::fs::read(world).unwrap()
+            std::fs::read(&world).unwrap()
         );
+        let same = upload_file(&code, Some(direct), &world, w).unwrap();
+        assert!(same.kept_existing && !same.pending);
+        assert!(uploads::pending(&players_dir).unwrap().is_empty());
         let json = tmp.path().join("starRevenge4.9.json");
         let rel = "sm64hack_jsons/custom_jsons/starRevenge4.9.json";
         std::fs::write(&json, b"{}").unwrap();
-        assert!(!upload_file(&code, Some(direct), &json, rel).unwrap());
+        assert!(
+            upload_file(&code, Some(direct), &json, rel)
+                .unwrap()
+                .pending
+        );
         assert!(!host_ap.join(rel).exists());
         uploads::review(&players_dir, &host_ap, rel, true).unwrap();
         assert_eq!(std::fs::read(host_ap.join(rel)).unwrap(), b"{}");

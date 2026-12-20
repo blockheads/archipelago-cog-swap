@@ -298,7 +298,7 @@ mod tests {
 /// names the game, or one of its Python files declares `game = "<game>"` (the World class).
 pub fn find_apworld_for_game(custom_worlds: &Path, game: &str) -> Option<PathBuf> {
     let game = game.trim();
-    if game.is_empty() {
+    if game.is_empty() || custom_worlds.is_symlink() {
         return None;
     }
     let mut worlds: Vec<PathBuf> = std::fs::read_dir(custom_worlds)
@@ -313,7 +313,9 @@ pub fn find_apworld_for_game(custom_worlds: &Path, game: &str) -> Option<PathBuf
         })
         .collect();
     worlds.sort();
-    worlds.into_iter().find(|p| apworld_provides(p, game))
+    let mut matches = worlds.into_iter().filter(|p| apworld_provides(p, game));
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
 }
 
 fn apworld_provides(path: &Path, game: &str) -> bool {
@@ -332,7 +334,7 @@ fn apworld_provides(path: &Path, game: &str) -> bool {
         };
         let name = entry.name().map(|n| n.to_string()).unwrap_or_default();
         let is_manifest = name.rsplit('/').next() == Some("archipelago.json");
-        if !(is_manifest || name.ends_with("/__init__.py")) || entry.size() > remaining {
+        if !(is_manifest || name.ends_with(".py")) || entry.size() > remaining {
             continue;
         }
         let size = entry.size();
@@ -414,5 +416,10 @@ mod apworld_tests {
             Some(cw.join("fm.apworld"))
         );
         assert_eq!(find_apworld_for_game(cw, "Factorio"), None);
+        apworld(
+            &cw.join("another.apworld"),
+            &[("another/world.py", "game = 'SM64 Romhack'")],
+        );
+        assert_eq!(find_apworld_for_game(cw, "SM64 Romhack"), None);
     }
 }

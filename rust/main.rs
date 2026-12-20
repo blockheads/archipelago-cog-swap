@@ -88,6 +88,9 @@ enum Command {
         /// Include YAML templates from <ap_root>/acs_templates in the synced pack.
         #[arg(long)]
         templates: bool,
+        /// Automatically install dependencies from all room-code holders. APWorlds execute Python.
+        #[arg(long)]
+        trust_uploads: bool,
         /// Bind iroh to a specific local address without relays (for local/LAN testing).
         #[arg(long, hide = true)]
         bind: Option<SocketAddr>,
@@ -158,9 +161,12 @@ enum Command {
         file: PathBuf,
         /// Host room code (defaults to last joined code).
         code: Option<String>,
-        /// Include the matching local custom world for host review.
+        /// Require the matching custom world. It is included automatically when found.
         #[arg(long)]
         with_world: bool,
+        /// Skip automatic custom world and game data uploads.
+        #[arg(long, conflicts_with = "with_world")]
+        yaml_only: bool,
         /// Optional filename override on the host.
         #[arg(long)]
         name: Option<String>,
@@ -416,6 +422,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             no_server,
             no_tunnel,
             templates,
+            trust_uploads,
             bind,
         } => {
             let ap_env = resolve_ap(&settings)?;
@@ -437,9 +444,12 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             let token = host_session.token()?;
             let inbox = YamlInbox {
                 players_dir: host_session.players_dir(),
+                ap_root: ap_env.root.clone(),
+                trust_uploads,
                 token: Some(token.clone()),
-                on_received: Some(Arc::new(|fname, _| {
-                    if !fname.to_ascii_lowercase().ends_with(".yaml")
+                on_received: Some(Arc::new(move |fname, _| {
+                    if !trust_uploads
+                        && !fname.to_ascii_lowercase().ends_with(".yaml")
                         && !fname.to_ascii_lowercase().ends_with(".yml")
                     {
                         eprintln!("Pending file {fname}. Review with /inbox.");
@@ -460,6 +470,9 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             eprintln!("========================================================");
             eprintln!("  Archipelago Cog Swap Host Running");
             eprintln!("  Session:   {}", host_session.dir.display());
+            if trust_uploads {
+                eprintln!("  Automatic installs enabled. Anyone with the room code can supply Python code to Archipelago.");
+            }
             eprintln!("  Room Code: {room_code}");
             if tunnel_enabled {
                 eprintln!("  AP Server: tunneled over iroh (friends connect to 127.0.0.1:38281 — zero port forwarding!)");
@@ -841,47 +854,52 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             } else {
                 uploads::data_path(&resolve_ap(&settings)?.root, &file)?
             };
-            let kept = peer::upload_file(&code, peer_address, &file, &rel)?;
+            let status = peer::upload_file(&code, peer_address, &file, &rel)?;
             if interactive {
-                eprintln!("Sent {rel} for host approval.");
+                eprintln!("{}", status.message(&rel));
             }
-            Ok(json!({"uploaded":rel,"pending":true,"kept_existing":kept}))
+            Ok(
+                json!({"uploaded":rel,"pending":status.pending,"kept_existing":status.kept_existing}),
+            )
         }
         Command::PushYaml {
             file,
             with_world,
+            yaml_only,
             code,
             name,
             peer_address,
         } => {
             let room_code = resolve_code(code, &settings)?;
-            let saved = peer::upload_yaml(&room_code, peer_address, &file, name.as_deref())?;
+            let ap = if with_world {
+                Some(resolve_ap(&settings)?)
+            } else if yaml_only {
+                None
+            } else {
+                resolve_ap(&settings).ok()
+            };
+            let report = peer::upload_player_files(
+                &room_code,
+                peer_address,
+                &file,
+                name.as_deref(),
+                ap.as_ref(),
+                with_world,
+                Default::default(),
+            )?;
             if interactive {
-                eprintln!("Sent {saved} to host (auto-accepted into Players/).");
-            }
-            let mut world_sent = None;
-            if with_world {
-                let game = archipelago_cog_swap::host::parse_yaml_summary(
-                    &std::fs::read_to_string(&file)?,
-                    &saved,
-                )
-                .1;
-                let world =
-                    ap_env::find_apworld_for_game(&resolve_ap(&settings)?.custom_worlds, &game)
-                        .ok_or_else(|| {
-                            Error::new(
-                                "missing_world",
-                                format!("Sent {saved}. No local custom world found for {game}."),
-                            )
-                        })?;
-                let name = world.file_name().unwrap_or_default().to_string_lossy();
-                peer::upload_file(&room_code, peer_address, &world, &name)?;
-                if interactive {
-                    eprintln!("Sent {name} for host approval.");
+                for (name, status) in &report.dependencies {
+                    eprintln!("{}", status.message(name));
                 }
-                world_sent = Some(world);
+                for warning in &report.warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                eprintln!(
+                    "Sent {} to host (auto-accepted into Players/).",
+                    report.uploaded
+                );
             }
-            Ok(json!({"uploaded": saved, "world": world_sent}))
+            Ok(json!(report))
         }
 
         Command::Disable => {

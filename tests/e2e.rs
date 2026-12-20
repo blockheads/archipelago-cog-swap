@@ -54,6 +54,8 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
         published,
         Some(YamlInbox {
             players_dir: session.players_dir(),
+            ap_root: host_ap.clone(),
+            trust_uploads: false,
             token: Some(token.clone()),
             on_received: None,
         }),
@@ -131,7 +133,7 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
     assert_eq!(pushed["uploaded"], "alice.yaml");
     assert!(session.players_dir().join("alice.yaml").is_file());
 
-    // 3b. A player can explicitly include the corresponding custom world.
+    // 3b. A matching custom world goes with the YAML unless the player opts out.
     let package = client_ap.join("custom_worlds/local.apworld");
     let mut zip = zip::ZipWriter::new(fs::File::create(&package).unwrap());
     zip.start_file(
@@ -141,14 +143,37 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
     .unwrap();
     std::io::Write::write_all(&mut zip, b"game = 'Hollow Knight'").unwrap();
     zip.finish().unwrap();
+    let only = run_cli(&[
+        "push-yaml",
+        alice_yaml.to_str().unwrap(),
+        "--yaml-only",
+        "--peer-address",
+        &direct_addr,
+    ]);
+    assert!(only["world"].is_null());
+    assert!(!session.dir.join(".acs-inbox/local.apworld").exists());
     let sent = run_cli(&[
+        "push-yaml",
+        alice_yaml.to_str().unwrap(),
+        "--peer-address",
+        &direct_addr,
+    ]);
+    assert_eq!(sent["dependencies"]["local.apworld"]["pending"], true);
+    let required = run_cli(&[
         "push-yaml",
         alice_yaml.to_str().unwrap(),
         "--with-world",
         "--peer-address",
         &direct_addr,
     ]);
-    assert_eq!(sent["world"], package.to_str().unwrap());
+    assert_eq!(
+        required["dependencies"]["local.apworld"]["kept_existing"],
+        true
+    );
+    assert_eq!(
+        sent["world"],
+        package.canonicalize().unwrap().to_str().unwrap()
+    );
     assert!(session.dir.join(".acs-inbox/local.apworld").is_file());
     assert!(!host_ap.join("custom_worlds/local.apworld").exists());
 
@@ -232,4 +257,107 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
     assert!(!client_ap.join("acs_patches/AP_777_P1_Alice.apz3").exists());
 
     peer_server.shutdown().unwrap();
+}
+
+#[test]
+fn trusted_uploads_sync_only_matching_dependencies_and_reshare_world() {
+    use archipelago_cog_swap::{peer, uploads};
+    let tmp = tempfile::tempdir().unwrap();
+    let host = tmp.path().join("host");
+    let client = tmp.path().join("client");
+    fs::create_dir_all(&host).unwrap();
+    fs::create_dir_all(client.join("custom_worlds")).unwrap();
+    let session = HostSession::open(&tmp.path().join("room")).unwrap();
+    let ap = ApEnv::from_root(&host, None).unwrap();
+    let client_ap = ApEnv::from_root(&client, None).unwrap();
+    let published = session
+        .build_published(&ap, None, "Trusted", "127.0.0.1:38281", false, false, false)
+        .unwrap();
+    let token = session.token().unwrap();
+    let shared = SharedState::new(
+        published,
+        Some(YamlInbox {
+            players_dir: session.players_dir(),
+            ap_root: host.clone(),
+            trust_uploads: true,
+            token: Some(token.clone()),
+            on_received: None,
+        }),
+    )
+    .unwrap();
+    let server = PeerServer::start(
+        session.key().unwrap(),
+        shared,
+        Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        None,
+    )
+    .unwrap();
+    let addr = Some(server.local_addrs[0]);
+    let code = RoomCode {
+        endpoint_id: server.endpoint_id.clone(),
+        token: Some(token),
+    };
+    let yaml = tmp.path().join("Blue Fox.yaml");
+    let text =
+        "name: Blue Fox\ngame: SM64 Romhack\nSM64 Romhack:\n  json_file: 'Course' # no extension\n";
+    fs::write(&yaml, text).unwrap();
+    let world = "custom_worlds/sm64hacks.apworld";
+    let mut zip = zip::ZipWriter::new(fs::File::create(client.join(world)).unwrap());
+    zip.start_file(
+        "sm64hacks/__init__.py",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    std::io::Write::write_all(&mut zip, b"game = 'SM64 Romhack'").unwrap();
+    zip.finish().unwrap();
+    let data = "sm64hack_jsons/custom_jsons/local/course.json";
+    let other = "sm64hack_jsons/custom_jsons/other.json";
+    fs::create_dir_all(client.join(data).parent().unwrap()).unwrap();
+    fs::write(client.join(data), b"{}").unwrap();
+    fs::write(client.join(other), b"[]").unwrap();
+
+    let bad = RoomCode {
+        token: None,
+        ..code.clone()
+    };
+    assert!(peer::upload_file(&bad, addr, &client.join(world), "sm64hacks.apworld").is_err());
+    assert!(!host.join(world).exists());
+    let send = || {
+        peer::upload_player_files(
+            &code,
+            addr,
+            &yaml,
+            None,
+            Some(&client_ap),
+            false,
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let report = send();
+    assert!(report.warnings.is_empty());
+    assert_eq!(report.dependencies.len(), 2);
+    assert!(report
+        .dependencies
+        .values()
+        .all(|s| !s.pending && !s.kept_existing));
+    assert!(uploads::pending(&session.players_dir()).unwrap().is_empty());
+    assert_eq!(
+        fs::read(host.join(world)).unwrap(),
+        fs::read(client.join(world)).unwrap()
+    );
+    assert_eq!(fs::read(host.join(data)).unwrap(), b"{}");
+    assert!(!host.join(other).exists());
+    let got = peer::fetch_pack(&code, addr).unwrap();
+    assert_eq!(got.files.len(), 1);
+    assert_eq!(got.files[0].path, world);
+    assert_eq!(got.room.epoch, 1);
+    assert!(send()
+        .dependencies
+        .values()
+        .all(|s| s.kept_existing && !s.pending));
+    fs::write(client.join(data), b"[]").unwrap();
+    assert_eq!(send().warnings.len(), 1);
+    assert_eq!(fs::read(host.join(data)).unwrap(), b"{}");
+    server.shutdown().unwrap();
 }

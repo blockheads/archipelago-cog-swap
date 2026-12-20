@@ -37,9 +37,13 @@ For the command line, `acs update --check` reports availability and `acs update`
 
 ## Player files and setup
 
-Use **Send files** or drop one player YAML with any required dependencies. **Include matching custom .apworld** looks for the game in your local `custom_worlds`. You can also select a world explicitly. For game data, select a JSON, TXT, CSV or XML file from its game-specific folder inside Archipelago. For example, `sm64hack_jsons/custom_jsons/course.json` keeps that path on the host.
+Drop one player YAML or choose **Send files**. By default ACS looks for a single matching game in your local `custom_worlds`. It skips sending a world already published by the host with the same contents. For SM64 Romhack, a simple `json_file` setting also sends the matching custom JSON from `sm64hack_jsons/custom_jsons/`, preserving its subfolders. Clear **Auto-send matching .apworld and game data with my YAML** to send just your YAML.
 
-The host sees YAMLs in **Players** and dependencies in **Files awaiting review**. Use **Inspect files**, then **Install** or **Reject**. Only install worlds from trusted people. Archipelago runs their Python code and ACS shares installed worlds with the room. An upload cannot replace a different installed dependency. Incoming files stay under the session’s `.acs-inbox/` until reviewed.
+For weighted settings, ambiguous matches or other dependencies, select the world or data files explicitly. Choose JSON, TXT, CSV or XML files from a game-specific folder inside Archipelago. The host gets them at the same relative path. Base games, ROMs, player saves and server data stay local.
+
+The host sees YAMLs in **Players** immediately. New dependencies wait in the session’s `.acs-inbox/` under **Files awaiting review**. Use **Inspect files**, then **Install** or **Reject**. Installed worlds sync to the room automatically. Extra game data stays on the host. Uploads cannot overwrite a different installed dependency.
+
+**Trusted rooms only.** Before starting the host, you can enable **Automatically install uploads from trusted friends** or run `acs host my_session --trust-uploads` to skip review. Anyone with the room code can then install an APWorld. Archipelago runs the Python code inside these files on the host and on players’ machines. Leave this setting off unless everyone with the code is trusted.
 
 The room shares custom worlds and optional YAML templates before you choose a slot. Selecting a player syncs their generated patches, mod archives and companion files to `acs_patches/` with nested folders intact. ACS uses AP’s slot numbers and container metadata. Unknown files, spoilers, server saves and base games stay out of the pack. Slot selection controls downloads. Anyone with the room code can choose a player, so only share it with trusted friends.
 
@@ -54,13 +58,13 @@ Supply your own ROMs, game installs and saves locally. **Restore** reverses the 
 ### Command line
 
 ```sh
-acs push-yaml Alice.yaml ROOM_CODE --with-world
+acs push-yaml Alice.yaml ROOM_CODE
 acs push-file my_game.apworld ROOM_CODE
 acs push-file course.json ROOM_CODE --path sm64hack_jsons/custom_jsons/course.json
 acs join ROOM_CODE --slot "Blue Fox" --watch
 ```
 
-The host can list pending files with `/inbox` and use `/accept <file>` or `/reject <file>` with the displayed relative path. File limits are 512 KiB per YAML, 128 MiB per custom world and 16 MiB per data file.
+Use `push-yaml --yaml-only` to skip dependencies or `push-yaml --with-world` to require a matching custom world. The host can list pending files with `/inbox` and use `/accept <file>` or `/reject <file>` with the displayed relative path. File limits are 512 KiB per YAML, 128 MiB per custom world and 16 MiB per data file.
 
 ## How swaps protect progression
 
@@ -83,7 +87,7 @@ The command line supports `acs import AP_123.zip my_session --save path/to/game.
 ### Minecraft (Host) + Yu-Gi-Oh! Forbidden Memories (Friend)
 
 1. **Host (Minecraft):** Opens `acs` → **Host** → **Start hosting** → sends room code to friend → drops `Minecraft.yaml` onto the window.
-2. **Friend (Forbidden Memories):** Opens `acs` → pastes room code → drops `Yu-Gi-Oh.Forbidden.Memories.yaml` onto the window. Their name appears on the host's screen and `fm.apworld` syncs automatically if it's in the host's `custom_worlds/`.
+2. **Friend (Forbidden Memories):** Opens `acs` → pastes room code → drops `Yu-Gi-Oh.Forbidden.Memories.yaml` onto the window. Their name appears on the host's screen. If the friend supplies `fm.apworld`, the host approves it once and it syncs to everyone.
 3. **Host clicks Generate world:**
    * Host gets `AP_..._P1_Host.apmc` in their session patches and selects their slot under **Play as**, then clicks **Launch with patch** → connects to `127.0.0.1:38281`.
    * Friend clicks **Open Archipelago Launcher** → opens **BizHawk Client**, loads their Forbidden Memories ISO in BizHawk, and connects to `127.0.0.1:38281`.

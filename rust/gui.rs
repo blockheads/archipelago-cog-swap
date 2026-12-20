@@ -50,7 +50,7 @@ enum UiMsg {
     TunnelReady(PeerTunnel),
     PickedFolder(PickKind, PathBuf),
     PickedFiles(PickKind, Vec<PathBuf>),
-    YamlUploaded(String),
+    YamlUploaded(Box<peer::PlayerUpload>),
     Status(String),
     Error(String),
     HostSwapDone {
@@ -103,7 +103,8 @@ struct App {
     // Play
     room_code_input: String,
     slot_str: String,
-    include_world: bool,
+    auto_dependencies: bool,
+    trust_uploads: bool,
     pending_files: Vec<String>,
     loaded_pack: Option<Pack>,
     tunnel: Option<PeerTunnel>,
@@ -233,7 +234,8 @@ impl App {
             mode: Mode::Play,
             updates: Updates::Idle,
             room_code_input: settings.last_code.clone().unwrap_or_default(),
-            include_world: false,
+            auto_dependencies: true,
+            trust_uploads: false,
             pending_files: Vec::new(),
             slot_str: settings.slot_name.clone().unwrap_or_default(),
             python_str: settings
@@ -375,11 +377,17 @@ impl App {
                     }
                     _ => {}
                 },
-                UiMsg::YamlUploaded(name) => {
+                UiMsg::YamlUploaded(report) => {
                     self.busy = None;
                     self.progress = None;
-                    self.set_ok(format!("Sent {name} to host — syncing..."));
+                    self.set_ok(format!("Sent {} to host — syncing...", report.uploaded));
                     self.sync_and_play(ctx);
+                    for (name, status) in &report.dependencies {
+                        self.push_log(status.message(name));
+                    }
+                    for warning in &report.warnings {
+                        self.push_log(format!("Warning: {warning}"));
+                    }
                 }
                 UiMsg::Status(m) => self.set_ok(m),
                 UiMsg::Error(e) => {
@@ -848,21 +856,8 @@ impl App {
                             "Choose one player YAML at a time.",
                         ));
                     }
-                    let (player, game) =
+                    let (player, _) =
                         host::parse_yaml_summary(&std::fs::read_to_string(&path)?, &name);
-                    if self.include_world {
-                        if let Some(world) = ap_env::find_apworld_for_game(&ap.custom_worlds, &game)
-                        {
-                            jobs.insert(
-                                world
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned(),
-                                world,
-                            );
-                        }
-                    }
                     yaml = Some((path, player));
                 } else if lower.ends_with(".apworld") {
                     jobs.insert(name, path);
@@ -870,9 +865,9 @@ impl App {
                     jobs.insert(uploads::data_path(&ap.root, &path)?, path);
                 }
             }
-            Ok((code, yaml, jobs))
+            Ok((code, yaml, jobs, self.auto_dependencies.then_some(ap)))
         })();
-        let (code, yaml, jobs) = match result {
+        let (code, yaml, jobs, auto) = match result {
             Ok(batch) => batch,
             Err(e) => {
                 self.set_err(e.message);
@@ -889,19 +884,25 @@ impl App {
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<UiMsg> {
-                for (name, file) in &jobs {
-                    peer::upload_file(&code, None, file, name)?;
-                    let _ = tx.send(UiMsg::Log(format!("Sent {name} for host review.")));
-                }
                 if let Some((path, _)) = yaml {
-                    let saved = peer::upload_yaml(&code, None, &path, None)?;
-                    Ok(UiMsg::YamlUploaded(saved))
+                    let report = peer::upload_player_files(
+                        &code,
+                        None,
+                        &path,
+                        None,
+                        auto.as_ref(),
+                        false,
+                        jobs,
+                    )?;
+                    Ok(UiMsg::YamlUploaded(Box::new(report)))
                 } else {
+                    let mut statuses = vec![];
+                    for (name, file) in &jobs {
+                        let status = peer::upload_file(&code, None, file, name)?;
+                        statuses.push(status.message(name));
+                    }
                     let _ = tx.send(UiMsg::Done);
-                    Ok(UiMsg::Status(format!(
-                        "Sent {} file(s) for host review.",
-                        jobs.len()
-                    )))
+                    Ok(UiMsg::Status(statuses.join(" ")))
                 }
             })();
             let _ = tx.send(result.unwrap_or_else(|e| UiMsg::Error(e.message)));
@@ -989,6 +990,8 @@ impl App {
         let repaint = ctx.clone();
         let inbox = YamlInbox {
             players_dir: session.players_dir(),
+            ap_root: ap_env.root.clone(),
+            trust_uploads: self.trust_uploads,
             token: Some(token.clone()),
             on_received: Some(Arc::new(move |fname, _| {
                 let _ = tx.send(UiMsg::Status(format!("Received {fname} from friend.")));
@@ -1081,6 +1084,7 @@ impl App {
                 }
             }
             let _ = rh.peer_server.shutdown();
+            self.trust_uploads = false;
             self.set_ok("Stopped hosting.");
         }
     }
@@ -1638,10 +1642,10 @@ impl App {
         });
 
         ui.checkbox(
-            &mut self.include_world,
-            "Include matching custom .apworld with my YAML",
+            &mut self.auto_dependencies,
+            "Auto-send matching .apworld and game data with my YAML",
         )
-        .on_hover_text("The host must approve it before it is installed and shared with the room.");
+        .on_hover_text("Sends the matching custom world and a named SM64 Romhack custom JSON when found. Select other data files manually.");
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Advanced")
             .id_salt("play_advanced")
@@ -1796,6 +1800,16 @@ impl App {
             });
 
         ui.add_space(4.0);
+        ui.add_enabled(
+            !hosting && idle,
+            egui::Checkbox::new(
+                &mut self.trust_uploads,
+                "Automatically install uploads from trusted friends",
+            ),
+        );
+        if self.trust_uploads {
+            ui.colored_label(ui.visuals().warn_fg_color, "Anyone with the room code can supply Python code that Archipelago runs. Installed worlds are shared with all players.");
+        }
         if let Some(code) = live_code {
             let mut stop = false;
             ui.horizontal(|ui| {
