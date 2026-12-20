@@ -655,8 +655,12 @@ impl App {
                             slot.as_deref(),
                             Duration::from_secs(4),
                             &new_watch_stop,
-                            move |pack| {
+                            move |pack, progress_only| {
                                 let _ = tx_watch.send(UiMsg::PackLoaded(Box::new(pack.clone())));
+                                if progress_only {
+                                    repaint_watch.request_repaint();
+                                    return;
+                                }
                                 let note = if pack.room.epoch > last_epoch {
                                     last_epoch = pack.room.epoch;
                                     format!(
@@ -1010,6 +1014,12 @@ impl App {
                 return;
             }
         };
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        session.watch_progress(&ap_env, engine.as_ref(), &peer_server.state, move || {
+            let _ = tx.send(UiMsg::RosterChanged);
+            repaint.request_repaint();
+        });
         let room_code = RoomCode::format(&peer_server.endpoint_id, Some(&token));
 
         let mut supervisor_opt = None;

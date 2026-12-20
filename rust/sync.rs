@@ -148,13 +148,13 @@ pub fn watch(
         slot_name,
         interval,
         stop,
-        |_| {},
+        |_, _| {},
     )
 }
 
-/// Same as [`watch`], invoking `on_synced` whenever a new pack revision is applied.
+/// Same as [`watch`]. The callback flag is true for progress-only refreshes.
 #[allow(clippy::too_many_arguments)]
-pub fn watch_with_callback<F: FnMut(&Pack)>(
+pub fn watch_with_callback<F: FnMut(&Pack, bool)>(
     code: &RoomCode,
     direct: Option<SocketAddr>,
     ap_root: &Path,
@@ -164,32 +164,36 @@ pub fn watch_with_callback<F: FnMut(&Pack)>(
     stop: &AtomicBool,
     mut on_synced: F,
 ) -> Result<()> {
-    let mut last_fp = store.pack().ok().flatten().map(|p| pack_fingerprint(&p));
+    let mut last = store.pack().ok().flatten();
 
     while !stop.load(Ordering::Relaxed) {
         match peer::fetch_pack(code, direct) {
             Ok(pack) => {
-                let fp = pack_fingerprint(&pack);
-                if last_fp.as_deref() != Some(fp.as_str()) {
-                    crate::say(
-                        "epoch_changed",
-                        &format!(
-                            "Host updated session (epoch {}) — auto-syncing...",
-                            pack.room.epoch
-                        ),
-                        serde_json::json!({"epoch": pack.room.epoch}),
-                    );
-                    if let Err(e) =
+                if last.as_ref() != Some(&pack) {
+                    let progress_only = last.as_ref().is_some_and(|old| old.same_deployment(&pack));
+                    let result = if progress_only {
+                        store.set_pack(&pack)
+                    } else {
+                        crate::say(
+                            "epoch_changed",
+                            &format!(
+                                "Host updated session (epoch {}) — auto-syncing...",
+                                pack.room.epoch
+                            ),
+                            serde_json::json!({"epoch": pack.room.epoch}),
+                        );
                         apply_fetched_pack(code, direct, &pack, ap_root, store, slot_name)
-                    {
+                            .map(|_| ())
+                    };
+                    if let Err(e) = result {
                         crate::say(
                             "sync_error",
                             &format!("Auto-sync failed: {e}"),
                             serde_json::json!({"error": e.message}),
                         );
                     } else {
-                        last_fp = Some(fp);
-                        on_synced(&pack);
+                        on_synced(&pack, progress_only);
+                        last = Some(pack);
                     }
                 }
             }
@@ -210,11 +214,6 @@ pub fn watch_with_callback<F: FnMut(&Pack)>(
         }
     }
     Ok(())
-}
-
-fn pack_fingerprint(pack: &Pack) -> String {
-    let bytes = serde_json::to_vec(pack).unwrap_or_default();
-    blake3::hash(&bytes).to_hex().to_string()
 }
 
 #[cfg(test)]

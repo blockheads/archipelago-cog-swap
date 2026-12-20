@@ -32,7 +32,7 @@ For the command line, `acs update --check` reports availability and `acs update`
 2. Point **Archipelago folder** at your Archipelago / MultiworldGG install.
 3. Click **Start hosting**, click **Copy room code**, and send it to your friends.
 4. Drop your own `.yaml` onto the window if you're playing. Friends' `.yaml`s show up in **Players** automatically when they drop theirs.
-5. Review any pending dependencies, then click **Generate world**. Your server starts locally and friends auto-sync.
+5. Review any pending dependencies, then click **Generate world**. Your server starts locally and friends auto-sync. The roster refreshes check counts after MultiServer saves progress. Progress updates leave game files and connections alone.
 6. For a mid-run change, have new or swapping players drop their `.yaml` and click **Remove** on anyone leaving. **Dry-run** previews the swap against the last saved progress. **Cog-Swap** runs the checks again before applying it. After a successful swap, reconnect to `127.0.0.1:38281`.
 
 ## Player files and setup

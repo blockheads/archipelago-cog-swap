@@ -61,6 +61,59 @@ impl HostSession {
         self.dir.join("current.apsave")
     }
 
+    /// Follow MultiServer autosaves while this room is being served. Avoid walking
+    /// worlds and patches again, and retry if the save was still being written.
+    pub fn watch_progress(
+        &self,
+        ap: &ApEnv,
+        engine: Option<&EngineRunner>,
+        shared: &std::sync::Arc<peer::SharedState>,
+        on_change: impl Fn() + Send + 'static,
+    ) {
+        let Some(engine) = engine.cloned() else {
+            return;
+        };
+        let session = self.clone();
+        let root = ap.root.clone();
+        let weak = std::sync::Arc::downgrade(shared);
+        std::thread::spawn(move || {
+            let save = session.save_path();
+            let modified = || fs::metadata(&save).and_then(|m| m.modified()).ok();
+            let mut last = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let Some(shared) = weak.upgrade() else { break };
+                let Some(stamp) = modified() else {
+                    last = None;
+                    continue;
+                };
+                if last == Some(stamp) {
+                    continue;
+                }
+                let room = shared.current_pack().room;
+                if room.active_players.is_empty() || room.epoch != session.current_epoch() {
+                    continue;
+                }
+                let Ok(info) = engine.inspect(Some(&root), &session.multidata_path(), Some(&save))
+                else {
+                    continue;
+                };
+                if info.seed_name != room.seed_name
+                    || modified() != Some(stamp)
+                    || room.epoch != session.current_epoch()
+                {
+                    continue;
+                }
+                if let Ok(changed) = shared.update_counts(&room, info.active_players) {
+                    last = Some(stamp);
+                    if changed {
+                        on_change();
+                    }
+                }
+            }
+        });
+    }
+
     pub fn meta_path(&self) -> PathBuf {
         self.dir.join("session_meta.json")
     }

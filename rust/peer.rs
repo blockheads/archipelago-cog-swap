@@ -181,6 +181,30 @@ impl SharedState {
         Ok(())
     }
 
+    /// Apply only progress for the room we inspected. A concurrent swap or
+    /// file sync must never be reverted by a slow save read.
+    pub(crate) fn update_counts(
+        &self,
+        expected: &crate::pack::RoomInfo,
+        players: Vec<crate::pack::PlayerSummary>,
+    ) -> Result<bool> {
+        let mut inner = self.inner.write().unwrap();
+        if &inner.0.pack.room != expected
+            || !expected.same_slots(&players)
+            || expected.active_players == players
+        {
+            return Ok(false);
+        }
+        let mut pack = inner.0.pack.clone();
+        pack.room.active_players = players;
+        let json = serde_json::to_vec(&pack)?;
+        let gz = crate::pack::encode(&pack)?;
+        inner.0.pack = pack;
+        inner.1 = json;
+        inner.2 = gz;
+        Ok(true)
+    }
+
     pub fn current_pack(&self) -> Pack {
         self.inner.read().unwrap().0.pack.clone()
     }
@@ -1130,7 +1154,13 @@ mod tests {
                 tunnel_enabled: true,
                 epoch: 1,
                 seed_name: Some("SEED1".into()),
-                active_players: vec![],
+                active_players: vec![crate::pack::PlayerSummary {
+                    slot: 1,
+                    name: "Blue Fox".into(),
+                    game: "Factorio".into(),
+                    checks_done: 0,
+                    checks_total: 10,
+                }],
             },
             files: vec![
                 Entry {
@@ -1193,6 +1223,34 @@ mod tests {
         assert!(store.has(&small_hash, small_sz));
         assert!(store.has(&big_hash, big_sz));
 
+        // An autosave refresh reaches the watcher without deploying files.
+        store.set_pack(&got_pack).unwrap();
+        let mut roster = got_pack.room.active_players.clone();
+        roster[0].checks_done = 2;
+        assert!(state.update_counts(&got_pack.room, roster.clone()).unwrap());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let client_ap = tmp.path().join("client-ap");
+        crate::sync::watch_with_callback(
+            &code,
+            Some(direct),
+            &client_ap,
+            &store,
+            None,
+            Duration::from_secs(1),
+            &stop,
+            |pack, progress_only| {
+                assert!(progress_only);
+                assert_eq!(pack.room.active_players, roster);
+                stop.store(true, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        assert!(!client_ap.exists());
+        let progress = store.pack().unwrap().unwrap();
+        assert_eq!(progress.room.active_players, roster);
+        roster[0].name = "Another player".into();
+        assert!(!state.update_counts(&progress.room, roster).unwrap());
+
         // 3. Live pack reload (simulating /cog-swap epoch bump)
         let mut pack_v2 = pack_v1;
         pack_v2.room.epoch = 2;
@@ -1205,6 +1263,11 @@ mod tests {
             .unwrap();
         let got_v2 = fetch_pack(&code, Some(direct)).unwrap();
         assert_eq!(got_v2.room.epoch, 2);
+        assert!(!progress.same_deployment(&got_v2));
+        assert!(!state
+            .update_counts(&progress.room, got_v2.room.active_players)
+            .unwrap());
+        assert_eq!(state.current_pack().room.epoch, 2);
 
         // 4. Auto-accept YAML upload (including filenames with spaces) + bad token rejection
         let client_yaml = tmp.path().join("Dave - Factorio.yaml");

@@ -137,7 +137,33 @@ pub fn decode(bytes: &[u8]) -> Result<Pack> {
     Ok(serde_json::from_slice(bytes)?)
 }
 
+impl RoomInfo {
+    pub(crate) fn same_slots(&self, players: &[PlayerSummary]) -> bool {
+        self.active_players.len() == players.len()
+            && self
+                .active_players
+                .iter()
+                .zip(players)
+                .all(|(a, b)| a.slot == b.slot && a.name == b.name && a.game == b.game)
+    }
+}
+
 impl Pack {
+    /// An autosave can change the check counters without changing what to install.
+    pub(crate) fn same_deployment(&self, other: &Pack) -> bool {
+        if self.schema != other.schema
+            || self.name != other.name
+            || self.host != other.host
+            || self.files != other.files
+            || !self.room.same_slots(&other.room.active_players)
+        {
+            return false;
+        }
+        let mut room = self.room.clone();
+        room.active_players.clone_from(&other.room.active_players);
+        room == other.room
+    }
+
     /// Strictly validates every entry so a host pack can only write whitelisted Archipelago paths.
     pub fn validate(&self) -> Result<()> {
         let bad = |m: String| Err(Error::new("invalid_pack", m));

@@ -454,6 +454,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                 )));
             }
             let peer_server = PeerServer::start(key, shared.clone(), bind, p2p_port)?;
+            host_session.watch_progress(&ap_env, engine.as_ref(), &shared, || {});
             let room_code = RoomCode::format(&peer_server.endpoint_id, Some(&token));
 
             eprintln!("========================================================");
