@@ -394,3 +394,124 @@ fn trusted_uploads_sync_only_matching_dependencies_and_reshare_world() {
     assert_eq!(fs::read(host.join(data)).unwrap(), b"{}");
     server.shutdown().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn managed_room_enforces_read_access_roles_and_current_preview() {
+    use archipelago_cog_swap::{
+        engine::EngineRunner,
+        managed::{Action, Manager, Request},
+        peer,
+        store::Store,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let session = HostSession::open(&tmp.path().join("game")).unwrap();
+    let root = tmp.path().join("ap");
+    fs::create_dir_all(root.join("custom_worlds")).unwrap();
+    fs::write(root.join("custom_worlds/large.apworld"), vec![42; 90_000]).unwrap();
+    let owner = "b".repeat(64);
+    fs::write(
+        session.dir.join("access.json"),
+        serde_json::to_vec(&serde_json::json!({"owner":owner})).unwrap(),
+    )
+    .unwrap();
+    let script = tmp.path().join("controller.py");
+    fs::write(
+        &script,
+        "import sys\nassert sys.argv[1] in ['recover','preview']\nprint('ok')",
+    )
+    .unwrap();
+    let ap = ApEnv::from_root(&root, None).unwrap();
+    let pack = session
+        .build_published(&ap, None, "test", "127.0.0.1:38281", false, false, false)
+        .unwrap();
+    let wanted = vec![(pack.pack.files[0].hash.clone(), 90_000)];
+    let token = session.token().unwrap();
+    let manager = Manager::open(
+        session.clone(),
+        ap,
+        EngineRunner::new("python3".into(), tmp.path().into()),
+        script,
+    )
+    .unwrap();
+    let shared = SharedState::with_manager(
+        pack,
+        Some(YamlInbox {
+            players_dir: session.players_dir(),
+            ap_root: root,
+            trust_uploads: false,
+            token: Some(token.clone()),
+            on_received: None,
+        }),
+        Some(manager),
+    )
+    .unwrap();
+    let srv = PeerServer::start(
+        session.key().unwrap(),
+        shared,
+        Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        None,
+    )
+    .unwrap();
+    let addr = Some(srv.local_addrs[0]);
+    let code = RoomCode {
+        endpoint_id: srv.endpoint_id.clone(),
+        token: Some(token),
+    };
+    let bad = RoomCode {
+        token: None,
+        ..code.clone()
+    };
+    let store = Store::open(&tmp.path().join("store")).unwrap();
+    assert!(peer::fetch_pack(&bad, addr).is_err());
+    assert!(peer::fetch_files(&bad, addr, &store, &wanted).is_err());
+    assert!(!store.has(&wanted[0].0, 90_000));
+    peer::fetch_files(&code, addr, &store, &wanted).unwrap();
+    assert!(store.has(&wanted[0].0, 90_000));
+    let send = |key: &str, action: Action, rev: &str, val: &str| {
+        peer::manage(
+            &code,
+            addr,
+            key,
+            &Request {
+                action,
+                value: val.into(),
+                revision: rev.into(),
+                confirm: "SWAP".into(),
+            },
+        )
+    };
+    assert!(send("invalid", Action::Status, "", "").is_err());
+    let status = send(&owner, Action::Status, "", "").unwrap();
+    let rev = &status.revision;
+    let admin = send(&owner, Action::Grant, rev, "Alex")
+        .unwrap()
+        .invitation
+        .unwrap();
+    let key = admin.rsplit(':').next().unwrap();
+    assert!(send(key, Action::Memory, rev, "128").is_err());
+    assert!(send(&owner, Action::Memory, rev, "-1").is_err());
+    assert_eq!(send(&owner, Action::Memory, rev, "0").unwrap().memory, 0);
+    assert_eq!(
+        send(&owner, Action::Memory, rev, "384").unwrap().memory,
+        384
+    );
+    assert!(send(key, Action::Swap, rev, "").is_err());
+    assert!(send(key, Action::Preview, rev, "").unwrap().ready);
+    let yaml = tmp.path().join("a.yaml");
+    fs::write(&yaml, "name: A\ngame: B\n").unwrap();
+    peer::upload_yaml(&code, addr, &yaml, None).unwrap();
+    assert!(send(key, Action::Swap, rev, "").is_err());
+    fs::write(&yaml, "name: A\ngame: C\n").unwrap();
+    assert!(peer::upload_yaml(&code, addr, &yaml, None).is_err());
+    let state = send(key, Action::Status, "", "").unwrap();
+    assert!(!state.ready);
+    assert!(!state.owner);
+    let state = send(key, Action::Remove, &state.revision, "a.yaml").unwrap();
+    assert!(state.players.is_empty());
+    let state = send(key, Action::Undo, &state.revision, "a.yaml").unwrap();
+    assert_eq!(state.players.len(), 1);
+    send(&owner, Action::Revoke, &state.revision, "Alex").unwrap();
+    assert!(send(key, Action::Status, "", "").is_err());
+    srv.shutdown().unwrap();
+}

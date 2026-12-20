@@ -102,6 +102,8 @@ struct App {
 
     // Play
     room_code_input: String,
+    room_panel: crate::room_ui::Panel,
+    desktop_panel: crate::room_ui::DesktopPanel,
     slot_str: String,
     auto_dependencies: bool,
     trust_uploads: bool,
@@ -234,6 +236,8 @@ impl App {
             mode: Mode::Play,
             updates: Updates::Idle,
             room_code_input: settings.last_code.clone().unwrap_or_default(),
+            room_panel: Default::default(),
+            desktop_panel: Default::default(),
             auto_dependencies: true,
             trust_uploads: false,
             pending_files: Vec::new(),
@@ -344,8 +348,17 @@ impl App {
                     self.updates = state;
                 }
                 UiMsg::Log(l) => self.push_log(l),
-                UiMsg::Progress(t, f) => self.progress = Some((t, f)),
-                UiMsg::PackLoaded(p) => self.loaded_pack = Some(*p),
+                UiMsg::Progress(t, f) => self.progress = (f < 1.0).then_some((t, f)),
+                UiMsg::PackLoaded(p) => {
+                    if self
+                        .loaded_pack
+                        .as_ref()
+                        .is_none_or(|old| old.room.epoch != p.room.epoch || old.host != p.host)
+                    {
+                        self.desktop_panel.refresh();
+                    }
+                    self.loaded_pack = Some(*p);
+                }
                 UiMsg::TunnelReady(t) => {
                     self.push_log(format!("Tunnel open on 127.0.0.1:{}", t.local_addr.port()));
                     self.tunnel = Some(t);
@@ -380,8 +393,16 @@ impl App {
                 UiMsg::YamlUploaded(report) => {
                     self.busy = None;
                     self.progress = None;
-                    self.set_ok(format!("Sent {} to host — syncing...", report.uploaded));
-                    self.sync_and_play(ctx);
+                    if self.is_dedicated() {
+                        self.set_ok(format!(
+                            "Submitted {} for the next roster.",
+                            report.uploaded
+                        ));
+                        self.desktop_panel.refresh();
+                    } else {
+                        self.set_ok(format!("Sent {} to host — syncing...", report.uploaded));
+                        self.sync_and_play(ctx);
+                    }
                     for (name, status) in &report.dependencies {
                         self.push_log(status.message(name));
                     }
@@ -445,6 +466,7 @@ impl App {
                 }
                 UiMsg::RosterChanged => self.refresh_host_roster(),
                 UiMsg::Done => {
+                    self.desktop_panel.refresh();
                     self.busy = None;
                     self.progress = None;
                 }
@@ -631,10 +653,9 @@ impl App {
                     let want_tunnel = p.room.tunnel_enabled;
                     let _ = tx.send(UiMsg::PackLoaded(Box::new(p)));
                     if want_tunnel {
-                        if let Ok(tun) = PeerTunnel::start(code.clone(), None, 38281) {
-                            connect_str = format!("127.0.0.1:{}", tun.local_addr.port());
-                            let _ = tx.send(UiMsg::TunnelReady(tun));
-                        }
+                        let tun = PeerTunnel::start(code.clone(), None, 38281)?;
+                        connect_str = tun.local_addr.to_string();
+                        let _ = tx.send(UiMsg::TunnelReady(tun));
                     }
                 }
                 Ok((
@@ -697,7 +718,18 @@ impl App {
         });
     }
 
+    fn is_dedicated(&self) -> bool {
+        RoomCode::parse(self.room_code_input.trim()).is_ok_and(|r| r.dedicated())
+    }
+
     fn maybe_auto_sync(&mut self, ctx: &egui::Context) {
+        if self.is_dedicated()
+            && (self.settings.last_code.as_deref() != Some(self.room_code_input.trim())
+                || self.slot_str.trim().is_empty()
+                || self.loaded_pack.is_none())
+        {
+            return;
+        }
         if self.mode != Mode::Play || self.busy.is_some() {
             return;
         }
@@ -791,7 +823,7 @@ impl App {
             {
                 open_launcher = true;
             }
-            if ui.button("Patches").clicked() {
+            if ui.button("Game files").clicked() {
                 if let Err(e) = ap_env::open_folder(&dir) {
                     self.set_err(e.message);
                 }
@@ -896,6 +928,17 @@ impl App {
                     )?;
                     Ok(UiMsg::YamlUploaded(Box::new(report)))
                 } else {
+                    if code.dedicated() {
+                        archipelago_cog_swap::desktop::submit_files(
+                            &peer::dedicated::Client::new(&code, None),
+                            &jobs,
+                            None,
+                        )?;
+                        let _ = tx.send(UiMsg::Done);
+                        return Ok(UiMsg::Status(
+                            "Room dependencies submitted for review.".into(),
+                        ));
+                    }
                     let mut statuses = vec![];
                     for (name, file) in &jobs {
                         let status = peer::upload_file(&code, None, file, name)?;
@@ -1603,7 +1646,20 @@ impl App {
             .show(ui, |ui| {
                 self.ui_ap_folder_row(ctx, ui);
                 ui.label("Room code");
-                ui.add(wide(&mut self.room_code_input).hint_text("paste the host's room code"));
+                if ui
+                    .add(
+                        wide(&mut self.room_code_input)
+                            .password(true)
+                            .hint_text("paste the room code"),
+                    )
+                    .changed()
+                {
+                    self.watch_stop.store(true, Ordering::Relaxed);
+                    self.watching = false;
+                    self.tunnel = None;
+                    self.last_synced_code = None;
+                    self.loaded_pack = None;
+                }
                 ui.end_row();
             });
 
@@ -1619,7 +1675,12 @@ impl App {
                 self.pick_files_async(ctx, PickKind::ClientFiles, "Choose player files");
             }
 
-            if has_code && !self.watching && idle && ui.button("Reconnect").clicked() {
+            if has_code
+                && !self.is_dedicated()
+                && !self.watching
+                && idle
+                && ui.button("Reconnect").clicked()
+            {
                 self.sync_and_play(ctx);
             }
 
@@ -1637,7 +1698,7 @@ impl App {
             if self.watching {
                 ui.weak("auto-sync on");
             } else if has_code {
-                ui.weak("drop .yaml anywhere to send & sync");
+                ui.weak("drop a player YAML here");
             }
         });
 
@@ -1697,6 +1758,38 @@ impl App {
                     });
             });
 
+        if let Ok(code) = RoomCode::parse(self.room_code_input.trim()) {
+            if code.dedicated() {
+                let mut settings = self.settings.clone();
+                if !self.ap_root_str.trim().is_empty() {
+                    settings.ap_root = Some(PathBuf::from(self.ap_root_str.trim()));
+                }
+                if self
+                    .desktop_panel
+                    .render(ctx, ui, &code, &settings, &mut self.slot_str, idle)
+                {
+                    self.sync_and_play(ctx);
+                }
+                if let Some(pack) = self.loaded_pack.clone().filter(|p| {
+                    p.host == code.endpoint_id
+                        && self.watching
+                        && self.settings.slot_name.as_ref() == Some(&self.slot_str)
+                }) {
+                    if let Some(tunnel) = &self.tunnel {
+                        let address = tunnel.local_addr.to_string();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(&address);
+                            if ui.small_button("Copy address").clicked() {
+                                ctx.copy_text(address);
+                            }
+                            ui.weak("Keep ACS open while playing.");
+                        });
+                    }
+                    self.ui_slot(ctx, ui, &pack, None);
+                }
+                return;
+            }
+        }
         if let Some(pack) = self.loaded_pack.clone() {
             ui.add_space(6.0);
             let addr = match &self.tunnel {
@@ -1766,6 +1859,7 @@ impl App {
             }
             self.ui_slot(ctx, ui, &pack, None);
         }
+        self.room_panel.render(ctx, ui, self.room_code_input.trim());
     }
 
     fn ui_host(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {

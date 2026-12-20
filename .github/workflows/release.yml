@@ -42,6 +42,15 @@ jobs:
             chmod +x "out/${{ matrix.bin }}" stage/acs
             tar -czf "out/${{ matrix.bundle }}" -C stage .
           fi
+      - name: Package ACS Dedicated without the desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p acs-dedicated --profile dist --locked --target ${{ matrix.target }}
+          mkdir -p dedicated
+          cp "target/${{ matrix.target }}/dist/acs-dedicated" dedicated/
+          cp vps/{room.py,dedicated.py,acs-dedicated.service,acs-dedicated-tunnel.service,run-tunneled,pull_backup.py,DEDICATED.md} dedicated/
+          cp -r vps/draft dedicated/
+          tar -czf out/acs-dedicated-linux-x86_64.tar.gz -C dedicated .
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -74,6 +83,9 @@ jobs:
             '**Players (no Python required — download & double-click):**' \
             '- **Windows:** `acs-windows-x86_64.exe`' \
             '- **Linux:** `acs-linux-x86_64`' \
+            '' \
+            '**Dedicated pilot (Linux, separate room and port):**' \
+            '- acs-dedicated-linux-x86_64.tar.gz' \
             '' \
             '**Hosts (executable and README):**' \
             '- **Windows:** `acs-host-windows-x86_64.zip`' \

@@ -37,6 +37,8 @@ pub struct RoomInfo {
 pub enum FileKind {
     /// Deployed into `<ap_root>/custom_worlds/<name>.apworld`.
     ApWorld,
+    /// Portable, approved game-specific resources from a Dedicated archive.
+    GameData,
     /// Generated per-slot patch/container file deployed into `<ap_root>/acs_patches/...`.
     Patch,
     /// Optional YAML template synced into `<ap_root>/acs_templates/...`.
@@ -204,6 +206,14 @@ impl Pack {
                             "ApWorld must be directly under custom_worlds/: {}",
                             e.path
                         ));
+                    }
+                }
+                FileKind::GameData => {
+                    if !matches!(
+                        crate::uploads::classify(&e.path),
+                        Ok(crate::uploads::Kind::Data)
+                    ) {
+                        return bad(format!("Invalid game data path {}", e.path));
                     }
                 }
                 FileKind::Patch => {

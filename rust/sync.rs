@@ -76,6 +76,15 @@ pub fn join_and_sync(
     store: &Store,
     slot_name: Option<&str>,
 ) -> Result<SyncSummary> {
+    if code.dedicated() {
+        return dedicated_sync(
+            &peer::dedicated::Client::new(code, direct),
+            ap_root,
+            store,
+            slot_name,
+            None,
+        );
+    }
     let pack = peer::fetch_pack(code, direct)?;
     apply_fetched_pack(code, direct, &pack, ap_root, store, slot_name)
 }
@@ -167,44 +176,72 @@ pub fn watch_with_callback<F: FnMut(&Pack, bool)>(
     let mut last = store.pack().ok().flatten();
 
     while !stop.load(Ordering::Relaxed) {
-        match peer::fetch_pack(code, direct) {
-            // The user can stop watching or switch rooms during a network request.
-            _ if stop.load(Ordering::Relaxed) => break,
-            Ok(pack) => {
-                if last.as_ref() != Some(&pack) {
-                    let progress_only = last.as_ref().is_some_and(|old| old.same_deployment(&pack));
-                    let result = if progress_only {
-                        store.set_pack(&pack)
-                    } else {
-                        crate::say(
-                            "epoch_changed",
-                            &format!(
-                                "Host updated session (epoch {}) — auto-syncing...",
-                                pack.room.epoch
-                            ),
-                            serde_json::json!({"epoch": pack.room.epoch}),
-                        );
-                        apply_fetched_pack(code, direct, &pack, ap_root, store, slot_name)
-                            .map(|_| ())
-                    };
-                    if let Err(e) = result {
-                        crate::say(
-                            "sync_error",
-                            &format!("Auto-sync failed: {e}"),
-                            serde_json::json!({"error": e.message}),
-                        );
-                    } else {
-                        on_synced(&pack, progress_only);
-                        last = Some(pack);
+        if code.dedicated() {
+            let client = peer::dedicated::Client::new(code, direct);
+            let result = (|| -> Result<()> {
+                let version = client.version()?;
+                if stop.load(Ordering::Relaxed)
+                    || last
+                        .as_ref()
+                        .is_some_and(|p| p.host == code.endpoint_id && p.room.epoch == version)
+                {
+                    return Ok(());
+                }
+                dedicated_sync(&client, ap_root, store, slot_name, Some(stop))?;
+                last = store.pack()?;
+                if let Some(pack) = &last {
+                    on_synced(pack, false);
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                crate::say(
+                    "sync_error",
+                    &format!("Auto-sync paused. {e}"),
+                    serde_json::json!({"error":e.message}),
+                );
+            }
+        } else {
+            match peer::fetch_pack(code, direct) {
+                // The user can stop watching or switch rooms during a network request.
+                _ if stop.load(Ordering::Relaxed) => break,
+                Ok(pack) => {
+                    if last.as_ref() != Some(&pack) {
+                        let progress_only =
+                            last.as_ref().is_some_and(|old| old.same_deployment(&pack));
+                        let result = if progress_only {
+                            store.set_pack(&pack)
+                        } else {
+                            crate::say(
+                                "epoch_changed",
+                                &format!(
+                                    "Host updated session (epoch {}) — auto-syncing...",
+                                    pack.room.epoch
+                                ),
+                                serde_json::json!({"epoch": pack.room.epoch}),
+                            );
+                            apply_fetched_pack(code, direct, &pack, ap_root, store, slot_name)
+                                .map(|_| ())
+                        };
+                        if let Err(e) = result {
+                            crate::say(
+                                "sync_error",
+                                &format!("Auto-sync failed: {e}"),
+                                serde_json::json!({"error": e.message}),
+                            );
+                        } else {
+                            on_synced(&pack, progress_only);
+                            last = Some(pack);
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                crate::say(
-                    "watch_wait",
-                    &format!("Waiting for host ({})...", e.message),
-                    serde_json::json!({}),
-                );
+                Err(e) => {
+                    crate::say(
+                        "watch_wait",
+                        &format!("Waiting for host ({})...", e.message),
+                        serde_json::json!({}),
+                    );
+                }
             }
         }
         let steps = (interval.as_millis() / 200).max(1);
@@ -216,6 +253,128 @@ pub fn watch_with_callback<F: FnMut(&Pack, bool)>(
         }
     }
     Ok(())
+}
+
+fn dedicated_sync(
+    client: &peer::dedicated::Client,
+    ap_root: &Path,
+    store: &Store,
+    slot_name: Option<&str>,
+    stop: Option<&AtomicBool>,
+) -> Result<SyncSummary> {
+    use crate::{
+        desktop,
+        pack::{RoomInfo, SCHEMA},
+        Error,
+    };
+    let state = client.status()?;
+    if state.version == 0 {
+        return Err(Error::new(
+            "no_game",
+            "This room has no game yet. Review the pending roster and generate first.",
+        ));
+    }
+    let session = desktop::fetch(client, &state)?;
+    session.require_consent(&desktop::approvals(client)?, false)?;
+    let mut pack = Pack {
+        schema: SCHEMA,
+        name: "ACS Dedicated".into(),
+        host: client.room.endpoint_id.clone(),
+        room: RoomInfo {
+            server_address: state.address,
+            tunnel_enabled: state.tunnel_enabled,
+            epoch: state.version,
+            seed_name: Some(state.seed),
+            active_players: session.manifest.slots.clone(),
+            ..Default::default()
+        },
+        files: Vec::new(),
+    };
+    if let Some(slot) = slot_name {
+        if !pack.room.active_players.iter().any(|p| p.name == slot) {
+            return Err(Error::new(
+                "missing_player",
+                "Select a name from the active roster.",
+            ));
+        }
+    }
+    for (name, d) in &session.manifest.files {
+        let (path, kind, owner) = if let Some(patch) = name.strip_prefix("patches/") {
+            let id = session.manifest.patch_owners[patch];
+            let player = pack
+                .room
+                .active_players
+                .iter()
+                .find(|p| p.slot == id)
+                .unwrap();
+            (
+                format!("acs_patches/{patch}"),
+                FileKind::Patch,
+                Some(player.name.clone()),
+            )
+        } else if let Some(input) = name.strip_prefix("inputs/") {
+            if input == "settings.json" {
+                continue;
+            }
+            let kind = if input.starts_with("custom_worlds/") {
+                FileKind::ApWorld
+            } else {
+                FileKind::GameData
+            };
+            (input.to_owned(), kind, None)
+        } else {
+            continue;
+        };
+        pack.files.push(Entry {
+            path,
+            kind,
+            slot_name: owner,
+            size: d.size,
+            hash: d.hash.clone(),
+        });
+    }
+    pack.validate()?;
+    let selected = select_entries(&pack, slot_name);
+    let (mut downloaded_files, mut downloaded_bytes) = (0, 0);
+    for e in &selected {
+        let name = if let Some(patch) = e.path.strip_prefix("acs_patches/") {
+            format!("patches/{patch}")
+        } else {
+            format!("inputs/{}", e.path)
+        };
+        let path = session.root().join(name);
+        if e.kind != FileKind::Patch {
+            let kind = if e.kind == FileKind::ApWorld {
+                crate::uploads::Kind::World
+            } else {
+                crate::uploads::Kind::Data
+            };
+            crate::uploads::validate(kind, &e.path, &std::fs::read(&path)?)?;
+        }
+        if !crate::hash::file(&store.object(&e.hash))
+            .is_ok_and(|(size, hash)| size == e.size && hash == e.hash)
+        {
+            store.put(&mut std::fs::File::open(path)?, &e.hash)?;
+            downloaded_files += 1;
+            downloaded_bytes += e.size;
+        }
+    }
+    if client.version()? != state.version || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Err(Error::new(
+            "stale",
+            "Room changed during sync. Reconnect to refresh.",
+        ));
+    }
+    let deploy = Target::new(ap_root.to_owned()).apply(&pack, &selected, store)?;
+    store.set_pack(&pack)?;
+    Ok(SyncSummary {
+        pack_name: pack.name,
+        server_address: pack.room.server_address,
+        epoch: state.version,
+        downloaded_files,
+        downloaded_bytes,
+        deploy,
+    })
 }
 
 #[cfg(test)]

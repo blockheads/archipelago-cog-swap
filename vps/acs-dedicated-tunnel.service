@@ -1,0 +1,18 @@
+[Unit]
+Description=ACS Dedicated with authenticated game tunnels
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/acs-dedicated
+ExecStart=/bin/sh %h/acs-dedicated/run-tunneled %h/acs-pilot %h/ap-server
+Restart=on-failure
+RestartSec=8s
+KillMode=mixed
+TimeoutStopSec=150s
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=default.target

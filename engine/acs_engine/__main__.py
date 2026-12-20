@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import desktop
 from .ap_loader import ArchipelagoEnv
 from .rebalance import generate_initial_seed, import_existing_game, run_cog_swap
 from .state import inspect_session
@@ -72,6 +73,13 @@ def _cmd_templates(args: argparse.Namespace) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="acs_engine", description="Archipelago Cog Swap Engine")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    job = sub.add_parser("desktop")
+    job.add_argument("action", choices=("generate", "preview", "swap"))
+    for flag in ("ap-root", "workspace", "recovery", "engine"):
+        job.add_argument("--" + flag, required=True)
+    job.add_argument("--seed", type=int)
+    job.set_defaults(func=desktop.run)
 
     p_ins = sub.add_parser("inspect")
     p_ins.add_argument("--ap-root", default=None)

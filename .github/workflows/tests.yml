@@ -24,6 +24,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Dedicated transport and desktop handoff
+        if: runner.os == 'Linux'
+        run: |
+          pip install pytest websockets==16.0
+          cargo fmt --all --check
+          cargo clippy -p acs-dedicated --all-targets --locked -- -D warnings
+          cargo build -p acs-dedicated --locked
+          PYTHONPATH=engine ACS_TEST_BIN_DIR="$PWD/target/debug" pytest -q vps/test_transport.py
 
   python-engine:
     runs-on: ubuntu-latest
@@ -33,4 +41,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pyyaml pytest
-      - run: PYTHONPATH=engine pytest engine/tests/ -v
+      - run: PYTHONPATH=engine pytest engine/tests/ vps/test_room.py vps/test_dedicated.py vps/test_pull_backup.py -v

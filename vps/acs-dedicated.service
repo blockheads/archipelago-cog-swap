@@ -1,0 +1,18 @@
+[Unit]
+Description=ACS Dedicated pilot
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/acs-dedicated
+EnvironmentFile=%h/acs-dedicated/dedicated.env
+ExecStart=%h/acs-dedicated/venv/bin/python %h/acs-dedicated/dedicated.py --room %h/acs-pilot --transport %h/acs-dedicated/acs-dedicated --server %h/ap-server/ArchipelagoServer --listen 0.0.0.0:38282 --address ${ACS_ADDRESS}
+Restart=on-failure
+RestartSec=8s
+KillMode=mixed
+TimeoutStopSec=150s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

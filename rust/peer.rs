@@ -6,9 +6,11 @@
 //! - `zfile <hash> <offset>` -> `1` + u64_le(compressed_size) + zstd bytes, or `2` (use `file`), or `0`
 //! - `upload_yaml <token> <size> <filename>\n<yaml bytes>` -> `1` + JSON `{"saved": "..."}` or `0` + error message
 //! - upload_world and upload_extra submit token-authenticated dependencies.
+//! - Managed rooms require a trailing player token on pack/file reads and
+//!   accept `manage <player token> <admin token> <JSON>` for room controls.
 //! - `tunnel <token>\n` -> `1` + raw bidirectional TCP tunnel to host's local Archipelago MultiServer, or `0`
 use crate::{
-    files,
+    files, managed,
     pack::Pack,
     store::Store,
     uploads::{self, Kind},
@@ -32,6 +34,9 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+#[path = "room_client.rs"]
+pub mod dedicated;
+
 const ALPN: &[u8] = b"acs/1";
 const STREAMS: usize = 8;
 
@@ -49,6 +54,12 @@ impl RoomCode {
             Some((id, tok)) if !tok.trim().is_empty() => (id.trim(), Some(tok.trim().to_owned())),
             _ => (s, None),
         };
+        if token
+            .as_deref()
+            .is_some_and(|t| t.contains(char::is_whitespace) || t.len() > 128)
+        {
+            return Err(Error::new("invalid_code", "Invalid room token."));
+        }
         let _: EndpointId = id_part
             .parse()
             .map_err(|_| Error::new("invalid_code", "That is not a valid acs room code."))?;
@@ -56,6 +67,10 @@ impl RoomCode {
             endpoint_id: id_part.to_owned(),
             token,
         })
+    }
+
+    pub fn dedicated(&self) -> bool {
+        self.token.as_deref().is_some_and(|t| t.starts_with("d1-"))
     }
 
     pub fn format(endpoint_id: &str, token: Option<&str>) -> String {
@@ -155,16 +170,35 @@ pub struct YamlInbox {
 /// Live-updatable state shared between the host supervisor and the iroh protocol handler.
 pub struct SharedState {
     inner: RwLock<(Published, Vec<u8>, Vec<u8>)>,
+    manager: Option<managed::Manager>,
     inbox: Option<YamlInbox>,
     tunnel_target: RwLock<Option<(SocketAddr, Option<String>)>>,
 }
 
 impl SharedState {
     pub fn new(published: Published, inbox: Option<YamlInbox>) -> Result<Arc<Self>> {
+        Self::with_manager(published, inbox, None)
+    }
+    pub fn with_manager(
+        published: Published,
+        inbox: Option<YamlInbox>,
+        manager: Option<managed::Manager>,
+    ) -> Result<Arc<Self>> {
+        if manager.is_some()
+            && !inbox.as_ref().is_some_and(|i| {
+                !i.trust_uploads && i.token.as_ref().is_some_and(|s| !s.is_empty())
+            })
+        {
+            return Err(Error::new(
+                "invalid_config",
+                "Managed rooms require a player code and manual approval.",
+            ));
+        }
         let json = serde_json::to_vec(&published.pack)?;
         let gz = crate::pack::encode(&published.pack)?;
         Ok(Arc::new(Self {
             inner: RwLock::new((published, json, gz)),
+            manager,
             inbox,
             tunnel_target: RwLock::new(None),
         }))
@@ -297,7 +331,52 @@ impl Handler {
         mut recv: iroh::endpoint::RecvStream,
         sent: &Sent,
     ) -> Result<()> {
-        let (request, rest) = read_header(&mut recv).await?;
+        let (request, rest) = tokio::time::timeout(Duration::from_secs(20), read_header(&mut recv))
+            .await
+            .map_err(failure)??;
+        let authorized = |token: Option<&str>| {
+            self.0
+                .inbox
+                .as_ref()
+                .and_then(|i| i.token.as_deref())
+                .is_some_and(|key| Some(key) == token)
+        };
+        if let Some(args) = request.strip_prefix("manage ") {
+            let mut fields = args.splitn(3, ' ');
+            let mut task = if self.0.manager.is_some() && authorized(fields.next()) {
+                let key = fields.next().unwrap_or_default().to_owned();
+                let req = fields.next().unwrap_or_default().to_owned();
+                let state = self.0.clone();
+                tokio::task::spawn_blocking(move || {
+                    state
+                        .manager
+                        .as_ref()
+                        .unwrap()
+                        .run(&state, &key, serde_json::from_str(&req)?)
+                })
+            } else {
+                tokio::task::spawn_blocking(|| {
+                    Err(Error::new(
+                        "denied",
+                        "Invalid room or administration unavailable.",
+                    ))
+                })
+            };
+            let result = loop {
+                tokio::select! {
+                    reply = &mut task=>break reply.map_err(failure)?,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        // A disconnected client must not interrupt a transaction.
+                        send.write_all(b" ").await.map_err(failure)?;
+                    }
+                }
+            };
+            send.write_all(&serde_json::to_vec(&result)?)
+                .await
+                .map_err(failure)?;
+            send.finish().map_err(failure)?;
+            return Ok(());
+        }
         let mut words = request.split_whitespace();
         let cmd = words.next();
 
@@ -310,11 +389,21 @@ impl Handler {
             return self.handle_upload(send, recv, rest, &request).await;
         }
 
-        match (
-            cmd,
-            words.next(),
-            words.next().and_then(|o| o.parse::<u64>().ok()),
-        ) {
+        let pack = matches!(cmd, Some("pack" | "pack.gz"));
+        let hash = if pack { None } else { words.next() };
+        let offset = if pack {
+            None
+        } else {
+            words.next().and_then(|o| o.parse::<u64>().ok())
+        };
+        if self.0.manager.is_some() && !authorized(words.next()) {
+            send.write_all(if pack { b"denied" } else { b"0" })
+                .await
+                .map_err(failure)?;
+            send.finish().map_err(failure)?;
+            return Ok(());
+        }
+        match (cmd, hash, offset) {
             (Some("pack"), None, None) => {
                 let bytes = self.0.inner.read().unwrap().1.clone();
                 send.write_all(&bytes).await.map_err(failure)?;
@@ -406,9 +495,17 @@ impl Handler {
             if size == 0 || size > kind.limit() {
                 return Err(Error::new("invalid_size", "Invalid upload size."));
             }
+            let _permit = match &self.0.manager {
+                Some(m) => Some(m.transfers.try_acquire().map_err(|_| {
+                    Error::new("busy", "An upload is already in progress. Retry shortly.")
+                })?),
+                None => None,
+            };
             let mut buf = [0u8; 64 << 10];
             while (body.len() as u64) < size {
-                match recv.read(&mut buf).await.map_err(failure)? {
+                let read = tokio::time::timeout(Duration::from_secs(30), recv.read(&mut buf))
+                    .await.map_err(failure)?.map_err(failure)?;
+                match read {
                     Some(n) => body.extend_from_slice(&buf[..n]),
                     None => break,
                 }
@@ -422,6 +519,9 @@ impl Handler {
             let filename = rel.to_owned();
             let state = self.0.clone();
             let receipt = tokio::task::spawn_blocking(move || {
+                if let Some(manager) = &state.manager {
+                    return manager.receive(&filename, &body);
+                }
                 let receipt = uploads::receive(&players, &root, trust, &filename, &body)?;
                 if kind == Kind::World && trust && !receipt.pending {
                     state.share_world(&filename, &receipt.path)?;
@@ -497,6 +597,7 @@ impl ProtocolHandler for Handler {
         let sent = Arc::new(Sent::default());
         let mut streams = tokio::task::JoinSet::new();
         while let Ok((send, recv)) = connection.accept_bi().await {
+            while streams.try_join_next().is_some() {}
             let (me, sent) = (self.clone(), sent.clone());
             streams.spawn(async move { me.answer(send, recv, &sent).await });
         }
@@ -617,6 +718,14 @@ impl Drop for PeerServer {
 }
 
 async fn connect(endpoint_id: &str, direct: Option<SocketAddr>) -> Result<(Endpoint, Connection)> {
+    connect_protocol(endpoint_id, direct, ALPN).await
+}
+
+async fn connect_protocol(
+    endpoint_id: &str,
+    direct: Option<SocketAddr>,
+    alpn: &[u8],
+) -> Result<(Endpoint, Connection)> {
     let id: EndpointId = endpoint_id
         .trim()
         .parse()
@@ -624,11 +733,13 @@ async fn connect(endpoint_id: &str, direct: Option<SocketAddr>) -> Result<(Endpo
     let mut builder = Endpoint::builder(presets::N0);
     let mut addr = EndpointAddr::new(id);
     if let Some(a) = direct {
-        builder = builder.relay_mode(RelayMode::Disabled);
+        builder = builder
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup();
         addr = addr.with_ip_addr(a);
     }
     let endpoint = builder.bind().await.map_err(failure)?;
-    let conn = tokio::time::timeout(Duration::from_secs(30), endpoint.connect(addr, ALPN))
+    let conn = tokio::time::timeout(Duration::from_secs(30), endpoint.connect(addr, alpn))
         .await
         .map_err(failure)?
         .map_err(failure)?;
@@ -642,10 +753,39 @@ async fn ask(conn: &Connection, request: &str) -> Result<iroh::endpoint::RecvStr
     Ok(recv)
 }
 
+pub fn manage(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    key: &str,
+    req: &managed::Request,
+) -> Result<managed::Status> {
+    let token = code
+        .token
+        .as_deref()
+        .ok_or_else(|| Error::new("missing_code", "Use the full player room code."))?;
+    let request = format!("manage {token} {key} {}\n", serde_json::to_string(req)?);
+    if request.len() > 1024 {
+        return Err(Error::new("invalid_action", "Request too long."));
+    }
+    runtime()?.block_on(async {
+        let (endpoint, conn) = connect(&code.endpoint_id, direct).await?;
+        let mut recv = ask(&conn, &request).await?;
+        let bytes = recv.read_to_end(4 << 20).await.map_err(failure)?;
+        conn.close(0u32.into(), b"done");
+        endpoint.close().await;
+        serde_json::from_slice::<Result<managed::Status>>(&bytes)?
+    })
+}
+
 pub fn fetch_pack(code: &RoomCode, direct: Option<SocketAddr>) -> Result<Pack> {
     runtime()?.block_on(async {
         let (endpoint, conn) = connect(&code.endpoint_id, direct).await?;
-        let gz = match ask(&conn, "pack.gz\n").await {
+        let gz = match ask(
+            &conn,
+            &format!("pack.gz {}\n", code.token.as_deref().unwrap_or("-")),
+        )
+        .await
+        {
             Ok(mut recv) => recv.read_to_end(64 << 20).await.unwrap_or_default(),
             Err(_) => vec![],
         };
@@ -660,8 +800,24 @@ pub fn fetch_pack(code: &RoomCode, direct: Option<SocketAddr>) -> Result<Pack> {
         };
         conn.close(0u32.into(), b"done");
         endpoint.close().await;
+        if bytes == b"denied" {
+            return Err(Error::new(
+                "bad_token",
+                "Invalid player code. Paste the full room code.",
+            ));
+        }
         let pack = crate::pack::decode(&bytes)?;
         pack.validate()?;
+        if pack
+            .files
+            .iter()
+            .any(|e| e.kind == crate::pack::FileKind::GameData)
+        {
+            return Err(Error::new(
+                "invalid_pack",
+                "Only verified Dedicated archives can supply game data.",
+            ));
+        }
         Ok(pack)
     })
 }
@@ -712,9 +868,10 @@ pub fn fetch_files(
         order.sort_by_key(|w| w.size);
         for want in order {
             let (conn, gate, meter) = (conn.clone(), gate.clone(), meter.clone());
+            let token = code.token.clone().unwrap_or_else(|| "-".into());
             jobs.spawn(async move {
                 let _turn = gate.acquire().await;
-                let ok = fetch_one(&conn, &want, &meter).await?;
+                let ok = fetch_one(&conn, &want, &meter, &token).await?;
                 if !ok {
                     return Err(Error::new(
                         "host_missing_file",
@@ -773,10 +930,15 @@ async fn resume(part: &Path, have: u64) -> Result<tokio::fs::File> {
     Ok(out)
 }
 
-async fn fetch_packed(conn: &Connection, want: &Want, meter: &crate::Meter) -> Result<bool> {
+async fn fetch_packed(
+    conn: &Connection,
+    want: &Want,
+    meter: &crate::Meter,
+    token: &str,
+) -> Result<bool> {
     let part = want.dest.with_extension("zpart");
     let have = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
-    let mut recv = ask(conn, &format!("zfile {} {have}\n", want.hash)).await?;
+    let mut recv = ask(conn, &format!("zfile {} {have} {token}\n", want.hash)).await?;
     let mut flag = [0u8];
     if recv.read_exact(&mut flag).await.is_err() || flag[0] != b'1' {
         let _ = tokio::fs::remove_file(&part).await;
@@ -841,7 +1003,12 @@ async fn fetch_packed(conn: &Connection, want: &Want, meter: &crate::Meter) -> R
     Ok(true)
 }
 
-async fn fetch_one(conn: &Connection, want: &Want, meter: &crate::Meter) -> Result<bool> {
+async fn fetch_one(
+    conn: &Connection,
+    want: &Want,
+    meter: &crate::Meter,
+    token: &str,
+) -> Result<bool> {
     crate::check_cancel()?;
     let (hash, size, dest) = (want.hash.as_str(), want.size, want.dest.as_path());
     if let Some(parent) = dest.parent() {
@@ -851,7 +1018,7 @@ async fn fetch_one(conn: &Connection, want: &Want, meter: &crate::Meter) -> Resu
     if want.compress
         && size >= 64 << 10
         && !tokio::fs::try_exists(&part).await.unwrap_or(false)
-        && fetch_packed(conn, want, meter).await?
+        && fetch_packed(conn, want, meter, token).await?
     {
         return Ok(true);
     }
@@ -864,7 +1031,7 @@ async fn fetch_one(conn: &Connection, want: &Want, meter: &crate::Meter) -> Resu
         }
         _ => 0,
     };
-    let mut recv = ask(conn, &format!("file {hash} {have}\n")).await?;
+    let mut recv = ask(conn, &format!("file {hash} {have} {token}\n")).await?;
     let mut flag = [0u8];
     recv.read_exact(&mut flag).await.map_err(failure)?;
     if flag[0] != b'1' {
@@ -962,6 +1129,35 @@ pub fn upload_player_files(
         dependencies: BTreeMap::new(),
         warnings: vec![],
     };
+    if code.dedicated() {
+        let mut dependencies = selected;
+        if let Some(ap) = auto {
+            let yaml = std::str::from_utf8(&bytes)
+                .map_err(|_| Error::new("invalid_yaml", "Expected UTF-8."))?;
+            let game = crate::host::parse_yaml_summary(yaml, &report.uploaded).1;
+            for (name, path) in uploads::matching_dependencies(ap, &game, yaml) {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("apworld"))
+                {
+                    report.world = Some(path.clone());
+                }
+                dependencies.entry(name).or_insert(path);
+            }
+        }
+        if require_world && report.world.is_none() {
+            return Err(Error::new(
+                "missing_world",
+                "No matching APWorld. Select the file explicitly.",
+            ));
+        }
+        report.dependencies = crate::desktop::submit_files(
+            &dedicated::Client::new(code, direct),
+            &dependencies,
+            Some((&report.uploaded, &bytes)),
+        )?;
+        return Ok(report);
+    }
     if let Some(ap) = auto {
         let yaml = std::str::from_utf8(&bytes)
             .map_err(|_| Error::new("invalid_yaml", "Expected a UTF-8 player YAML."))?;
@@ -1064,6 +1260,14 @@ pub fn upload_file(
             format!("Invalid dependency or file size for {rel}."),
         ));
     }
+    if code.dedicated() {
+        let mut result = crate::desktop::submit_files(
+            &dedicated::Client::new(code, direct),
+            &BTreeMap::from([(rel.to_owned(), path.to_owned())]),
+            None,
+        )?;
+        return Ok(result.remove(rel).unwrap());
+    }
     let reply = send_upload(code, direct, kind.command(), rel, &std::fs::read(path)?)?;
     Ok(serde_json::from_slice(&reply)?)
 }
@@ -1140,13 +1344,19 @@ impl PeerTunnel {
                 };
                 let local_addr = listener.local_addr()?;
 
-                let (endpoint, initial_conn) = match connect(&code.endpoint_id, direct).await {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.clone()));
-                        return Err(e);
-                    }
+                let alpn: &[u8] = if code.dedicated() {
+                    b"acs/dedicated/game/1"
+                } else {
+                    ALPN
                 };
+                let (endpoint, initial_conn) =
+                    match connect_protocol(&code.endpoint_id, direct, alpn).await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.clone()));
+                            return Err(e);
+                        }
+                    };
                 let _ = ready_tx.send(Ok(local_addr));
 
                 let conn_cell = Arc::new(tokio::sync::Mutex::new(Some(initial_conn)));
@@ -1188,7 +1398,7 @@ impl PeerTunnel {
                                             }
                                             if let Ok(Ok(fresh)) = tokio::time::timeout(
                                                 Duration::from_secs(15),
-                                                endpoint.connect(addr, ALPN),
+                                                endpoint.connect(addr, alpn),
                                             )
                                             .await
                                             {

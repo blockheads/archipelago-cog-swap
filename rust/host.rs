@@ -485,10 +485,10 @@ fn list_yamls_in(dir: &Path) -> Result<Vec<StagedYaml>> {
     Ok(out)
 }
 
-pub fn parse_yaml_summary(text: &str, fallback_file: &str) -> (String, String) {
+pub(crate) fn yaml_fields(text: &str) -> (Option<String>, Option<String>) {
     let mut name = None;
     let mut game = None;
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -512,6 +512,11 @@ pub fn parse_yaml_summary(text: &str, fallback_file: &str) -> (String, String) {
             }
         }
     }
+    (name, game)
+}
+
+pub fn parse_yaml_summary(text: &str, fallback_file: &str) -> (String, String) {
+    let (name, game) = yaml_fields(text);
     let stem = Path::new(fallback_file)
         .file_stem()
         .unwrap_or_default()

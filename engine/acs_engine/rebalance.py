@@ -670,6 +670,8 @@ def generate_initial_seed(
     out_dir: Path,
     meta_path: Path,
     seed: int | None = None,
+    *,
+    recovery: Path | None = None,
 ) -> dict[str, Any]:
     """Generates an initial Archipelago seed from `players_dir` and records `session_meta.json`."""
     specs = load_player_yamls(players_dir)
@@ -681,6 +683,8 @@ def generate_initial_seed(
 
     with tempfile.TemporaryDirectory(prefix="acs-generate-") as tmp:
         generated = run_generator(ap_root, players_dir, Path(tmp), gen_seed)
+        if recovery is not None:
+            shutil.copytree(generated.parent, recovery / "output", symlinks=True)
         version, multidata = load_multidata(generated)
         staged = Path(tmp) / "patches"
         patches = extract_player_files(generated, staged, extract_slot_info(multidata))
@@ -777,6 +781,7 @@ def _swap_plan(
         if target in remap and address not in checks.get((0, sender), ())
     )
     continuing = []
+    mismatches = []
     for prev, slot in remap.items():
         name, game = slots[prev]
         rng_slot = meta.get("players", {}).get(name, {}).get("rng_slot", prev)
@@ -790,9 +795,12 @@ def _swap_plan(
         items = received.get((0, prev, True), received.get((0, prev), ()))
         deliveries = Counter(tuple(item) for item in items if item[2] != 0)
         if deliveries != expected[prev]:
-            raise ValueError(
-                f"Checked locations and delivered items disagree for {name}. "
-                "Restore a matching save and multiworld before swapping."
+            missing = expected[prev] - deliveries
+            extra_deliveries = deliveries - expected[prev]
+            local = sum(count for (_, _, sender, _), count in missing.items() if sender == prev)
+            mismatches.append(
+                f"{name} ({missing.total()} unmatched checks, {local} local, "
+                f"{extra_deliveries.total()} unmatched deliveries)"
             )
         extra = [[item[0], slot, item[3]] for item in items if item[2] not in remap]
         continuing.append(
@@ -804,6 +812,15 @@ def _swap_plan(
                 "checked": checked,
                 "extra": extra,
             }
+        )
+    if mismatches:
+        # A legacy swap could point a departed recipient's completed check
+        # back at the finder without sending the reward. Server-origin items
+        # have no reliable source and must never be assigned by guesswork.
+        raise ValueError(
+            "Checked locations and delivered items disagree for " + ", ".join(mismatches)
+            + ". The existing game can stay online. Use a verified matching world and save "
+            "before swapping. No replacement items were sent."
         )
     return (
         players,
@@ -1047,6 +1064,8 @@ def run_cog_swap(
     meta_path: Path,
     dry_run: bool = False,
     seed: int | None = None,
+    *,
+    recovery: Path | None = None,
 ) -> dict[str, Any]:
     """Run AP's complete generation pipeline with live progress reserved before fill."""
     _, old = load_multidata(multidata_path)
@@ -1067,6 +1086,8 @@ def run_cog_swap(
     with tempfile.TemporaryDirectory(prefix="acs-swap-") as tmp:
         staging = Path(tmp)
         archive = generate_swap(ap_root, staging, [p.raw_doc for p in players], plan, meta["seed"])
+        if recovery is not None:
+            shutil.copytree(archive.parent, recovery / "output", symlinks=True)
         version, generated = load_multidata(archive)
         result = _validate_swap(old, generated, plan, players, remap)
         patches = staging / "patches"

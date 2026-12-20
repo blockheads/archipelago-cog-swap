@@ -1,12 +1,15 @@
 mod gui;
+mod room_ui;
 mod update;
 
 use archipelago_cog_swap::{
     ap_env::{self, ApEnv},
     config::{self, Settings},
     deploy::{DeployState, Target},
+    desktop,
     engine::EngineRunner,
     host::HostSession,
+    managed::{self, Action, Request},
     peer::{self, PeerServer, PeerTunnel, RoomCode, SharedState, YamlInbox},
     server::{ServerConfig, ServerSupervisor},
     size,
@@ -58,6 +61,9 @@ enum Command {
     /// Host a session: serves .apworld/patch sync over iroh P2P, auto-accepts friend YAMLs,
     /// supervises Archipelago MultiServer, and provides interactive /cog-swap commands.
     Host {
+        /// Run continuously with an external MultiServer and this trusted room.py controller.
+        #[arg(long, requires_all=["no_server","address"], conflicts_with_all=["trust_uploads","templates"])]
+        service: Option<PathBuf>,
         /// Session folder holding Players/, current.archipelago, current.apsave, patches/.
         #[arg(default_value = "acs_session")]
         session: PathBuf,
@@ -178,6 +184,38 @@ enum Command {
         /// Target relative to AP, e.g. sm64hack_jsons/custom_jsons/course.json.
         #[arg(long)]
         path: Option<String>,
+        #[arg(long, hide = true)]
+        peer_address: Option<SocketAddr>,
+    },
+    /// Review or change a Dedicated room. Generation and preview run on this desktop.
+    Room {
+        #[arg(value_enum, default_value = "status")]
+        action: desktop::Action,
+        /// YAML name, pending path, APWorld digest, backup ID or job ID.
+        #[arg(default_value = "")]
+        value: String,
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long)]
+        revision: Option<u64>,
+        #[arg(long, default_value = "")]
+        confirm: String,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long, hide = true)]
+        peer_address: Option<SocketAddr>,
+    },
+    /// Manage the configured room using a saved, endpoint-specific administrator credential.
+    Manage {
+        #[arg(value_enum, default_value = "status")]
+        action: Action,
+        /// Filename, RAM target in MiB (0 for Automatic), backup ID or admin name.
+        #[arg(default_value = "")]
+        value: String,
+        #[arg(long)]
+        confirm: Option<String>,
+        #[arg(long)]
+        revision: Option<String>,
         #[arg(long, hide = true)]
         peer_address: Option<SocketAddr>,
     },
@@ -409,7 +447,56 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             Ok(json!(report))
         }
 
+        Command::Room {
+            action,
+            value,
+            code,
+            revision,
+            confirm,
+            seed,
+            peer_address,
+        } => {
+            let room = resolve_code(code, &settings)?;
+            let client = peer::dedicated::Client::new(&room, peer_address);
+            let result = desktop::run(
+                &client,
+                &settings,
+                desktop::Request {
+                    action,
+                    value,
+                    revision,
+                    confirm,
+                    seed,
+                },
+            )?;
+            if interactive {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+            Ok(json!(result))
+        }
+        Command::Manage {
+            action,
+            value,
+            confirm,
+            revision,
+            peer_address,
+        } => {
+            let code = resolve_code(None, &settings)?;
+            let key = managed::credential(&code, "")?;
+            let req = Request {
+                action,
+                value,
+                revision: revision.unwrap_or_default(),
+                confirm: confirm.unwrap_or_default(),
+            };
+            let state = peer::manage(&code, peer_address, &key, &req)?;
+            if interactive {
+                println!("{}", serde_json::to_string_pretty(&state)?)
+            }
+            Ok(json!(state))
+        }
         Command::Host {
+            service,
             session,
             name,
             address,
@@ -425,6 +512,19 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             let ap_env = resolve_ap(&settings)?;
             let engine = resolve_engine(&settings, &ap_env).ok();
             let host_session = HostSession::open(&session)?;
+            let managed = service.is_some();
+            let _host_lock =
+                archipelago_cog_swap::files::Lock::take(&host_session.dir.join(".acs-host.lock"))?;
+            let manager = if let Some(path) = service {
+                Some(managed::Manager::open(
+                    host_session.clone(),
+                    ap_env.clone(),
+                    resolve_engine(&settings, &ap_env)?,
+                    path,
+                )?)
+            } else {
+                None
+            };
             let tunnel_enabled = !no_server && !no_tunnel;
             let server_address = address.unwrap_or_else(|| format!("127.0.0.1:{port}"));
 
@@ -453,7 +553,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                     }
                 })),
             };
-            let shared = SharedState::new(published, Some(inbox))?;
+            let shared = SharedState::with_manager(published, Some(inbox), manager)?;
             if tunnel_enabled {
                 shared.set_tunnel_target(Some((
                     SocketAddr::from(([127, 0, 0, 1], port)),
@@ -462,6 +562,14 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             }
             let peer_server = PeerServer::start(key, shared.clone(), bind, p2p_port)?;
             host_session.watch_progress(&ap_env, engine.as_ref(), &shared, || {});
+            if managed {
+                eprintln!("ACS room online. Game address {server_address}");
+                while !archipelago_cog_swap::CANCELLED.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                peer_server.shutdown()?;
+                return Ok(json!({"stopped":true}));
+            }
             let room_code = RoomCode::format(&peer_server.endpoint_id, Some(&token));
 
             eprintln!("========================================================");
@@ -769,26 +877,18 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                 }
             }
 
+            let tunneled = store.pack()?.is_some_and(|p| p.room.tunnel_enabled);
+            if interactive && tunneled && !watch {
+                eprintln!("Use join --watch or acs tunnel to open the game connection.");
+            }
             if watch {
-                let _tunnel = if store
-                    .pack()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| p.room.tunnel_enabled)
-                {
-                    match PeerTunnel::start(room_code.clone(), peer_address, tunnel_port) {
-                        Ok(t) => {
-                            eprintln!(
-                                "MultiServer tunnel active -> connect your game client to 127.0.0.1:{}",
-                                t.local_addr.port()
-                            );
-                            Some(t)
-                        }
-                        Err(e) => {
-                            eprintln!("Could not open tunnel: {e}");
-                            None
-                        }
-                    }
+                let _tunnel = if tunneled {
+                    let t = PeerTunnel::start(room_code.clone(), peer_address, tunnel_port)?;
+                    eprintln!(
+                        "MultiServer tunnel active. Connect your game client to {}",
+                        t.local_addr
+                    );
+                    Some(t)
                 } else {
                     None
                 };
@@ -886,10 +986,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                 for warning in &report.warnings {
                     eprintln!("Warning: {warning}");
                 }
-                eprintln!(
-                    "Sent {} to host (auto-accepted into Players/).",
-                    report.uploaded
-                );
+                eprintln!("Sent {} for the next roster.", report.uploaded);
             }
             Ok(json!(report))
         }

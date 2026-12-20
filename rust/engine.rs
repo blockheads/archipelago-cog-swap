@@ -122,6 +122,7 @@ impl EngineRunner {
             "__main__.py",
             "ap_loader.py",
             "artifacts.py",
+            "desktop.py",
             "generation.py",
             "rebalance.py",
             "state.py",
@@ -134,7 +135,7 @@ impl EngineRunner {
         })
     }
 
-    fn run<T: serde::de::DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
+    pub(crate) fn run<T: serde::de::DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
         let mut cmd = Command::new(&self.python);
         cmd.arg("-m").arg("acs_engine").args(args);
 

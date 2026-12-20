@@ -2,6 +2,16 @@
 
 Syncs Archipelago `.apworld`s and patch files from the host to friends, tunnels the server so nobody has to port-forward, and lets players join, leave, or switch games mid-run (`/cog-swap`) without losing progress.
 
+## ACS Desktop and Dedicated pilot
+
+Use the same Windows or Linux Desktop for play and local generation. Paste a Dedicated room code into **Play**, review new APWorld digests, select your slot and click **Play**. Anyone with the code and compatible generation tools can preview a roster change and apply it. Dedicated runs MultiServer and handles transfers, backups and recovery. Keep this pilot on a separate room code. In tunneled rooms each PC uses **Copy address** after pressing **Play** and keeps ACS open while playing.
+
+[Player walkthrough](vps/PLAY.md) · [Setup, controls and recovery](vps/DEDICATED.md) · [Design and validation](vps/desktop-swap-plan.md)
+
+## Existing managed VPS rooms
+
+Use **Play** on every PC, including the owner's. The VPS keeps the room available when the owner closes ACS. **Room administration** adds remote previews, swaps, backup controls, administrator invitations and a configurable generator RAM target. Use a matching managed-room client. See the [VPS setup and operating guide](vps/README.md).
+
 ## Download
 
 From the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap/releases/latest):

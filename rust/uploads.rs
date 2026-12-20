@@ -91,7 +91,7 @@ fn validate_world(bytes: &[u8]) -> Result<()> {
     }
 }
 
-fn validate(kind: Kind, rel: &str, body: &[u8]) -> Result<()> {
+pub(crate) fn validate(kind: Kind, rel: &str, body: &[u8]) -> Result<()> {
     if body.is_empty() || body.len() as u64 > kind.limit() {
         return Err(Error::new(
             "invalid_size",

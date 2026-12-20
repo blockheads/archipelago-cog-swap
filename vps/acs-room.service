@@ -1,0 +1,19 @@
+[Unit]
+Description=Archipelago Cog Swap room
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/acs
+Environment=ACS_CONFIG_DIR=%h/.config/archipelago-cog-swap
+Environment=ACS_GAME_PORT=38281
+EnvironmentFile=%h/acs/room.env
+ExecStart=%h/acs/acs host %h/game --service %h/acs/room.py --no-server --address ${ACS_ADDRESS} --password set-on-server --name "Archipelago"
+Restart=always
+RestartSec=8s
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=14min
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -19,6 +19,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
+name = "acs-dedicated"
+version = "0.1.0"
+dependencies = [
+ "iroh",
+ "tokio",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -197,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "archipelago-cog-swap"
-version = "0.2.11"
+version = "0.2.12-vps.1"
 dependencies = [
  "blake3",
  "clap",
@@ -205,6 +213,7 @@ dependencies = [
  "dirs",
  "eframe",
  "flate2",
+ "fs2",
  "getrandom 0.3.4",
  "hex",
  "iroh",
@@ -1460,6 +1469,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]

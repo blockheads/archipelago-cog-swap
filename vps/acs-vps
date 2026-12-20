@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Compatibility launcher. The VPS owns game state and player submissions."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+acs = str(here / "acs")
+args = sys.argv[1:]
+if not args or args == ["menu"]:
+    os.execv(acs, [acs, "gui"])
+if args == ["backup"]:
+    os.execv(sys.executable, [sys.executable, str(here / "pull_backup.py")])
+if args[0] == "site":
+    os.execv(
+        sys.executable,
+        [sys.executable, str(here / "before-managed" / "acs-vps"), *args],
+    )
+if args == ["status"]:
+    os.execv(acs, [acs, "manage", "status"])
+if args == ["preview"]:
+    state = subprocess.run(
+        [acs, "--json", "manage", "status"], check=False, capture_output=True, text=True
+    )
+    if state.returncode:
+        sys.exit(json.loads(state.stdout)["error"]["message"])
+    os.execv(
+        acs,
+        [acs, "manage", "preview", "--revision", json.loads(state.stdout)["revision"]],
+    )
+if args == ["--help"]:
+    print(
+        "acs-vps opens ACS. Use acs-vps status, preview, backup, or site. Game changes are in Play → Room administration."
+    )
+    sys.exit(0)
+sys.exit(
+    "Local deployment is retired. Use acs → Play → Room administration for game changes."
+)

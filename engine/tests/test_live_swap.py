@@ -227,7 +227,7 @@ def test_inconsistent_save_is_rejected_before_generation(session):
     save["received_items"][0, 1, True].pop()
     save_apsave(path, save)
     before = _snapshot(session.root)
-    with pytest.raises(ValueError, match="delivered items disagree"):
+    with pytest.raises(ValueError, match=r"delivered items disagree for Homer .*1 unmatched checks, 1 local"):
         session.run(False)
     assert _snapshot(session.root) == before
 

@@ -3,14 +3,17 @@
 pub mod ap_env;
 pub mod config;
 pub mod deploy;
+pub mod desktop;
 pub mod engine;
 pub mod files;
 pub mod hash;
 pub mod host;
+pub mod managed;
 pub mod pack;
 pub mod peer;
 pub mod play;
 pub mod server;
+pub mod session;
 pub mod store;
 pub mod sync;
 pub mod uploads;
@@ -21,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Structured error with stable machine code and human-readable message.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Error {
     pub code: String,
     pub message: String,

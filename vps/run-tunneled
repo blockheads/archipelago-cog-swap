@@ -1,0 +1,33 @@
+#!/bin/sh
+# Run with the controller as the working directory. The game and controller
+# inherit the same filesystem restrictions. Neither needs the old room files.
+set -eu
+umask 077
+base=$PWD
+room=${1:?room directory required}
+server=${2:?server directory required}
+mkdir -p "$room" "$base/run" "$server/logs"
+
+read=read-file,read-dir
+exec_read=$read,execute
+write=$read,write-file,make-reg,make-dir,make-sym,remove-file,remove-dir,refer,truncate
+set -- setpriv --no-new-privs --landlock-access fs \
+    --landlock-rule "path-beneath:$exec_read:/usr" \
+    --landlock-rule "path-beneath:$read:/etc" \
+    --landlock-rule "path-beneath:read-file,write-file:/dev/null" \
+    --landlock-rule "path-beneath:read-file:/dev/urandom" \
+    --landlock-rule "path-beneath:$exec_read:$base" \
+    --landlock-rule "path-beneath:$write,make-sock:$base/run" \
+    --landlock-rule "path-beneath:$write:$room" \
+    --landlock-rule "path-beneath:$exec_read:$server" \
+    --landlock-rule "path-beneath:$write:$server/logs"
+for sub in lib data share; do
+    runtime=$(realpath -e "$server/$sub")
+    set -- "$@" --landlock-rule "path-beneath:$exec_read:$runtime"
+done
+if [ -d /run/systemd/resolve ]; then
+    set -- "$@" --landlock-rule "path-beneath:$read:/run/systemd/resolve"
+fi
+exec env -i PATH=/usr/bin:/bin HOME="$base/run" TMPDIR="$base/run" LANG=C.UTF-8 \
+    "$@" -- "$base/venv/bin/python" -B "$base/dedicated.py" --room "$room" \
+    --transport "$base/acs-dedicated" --server "$server/ArchipelagoServer" --tunnel

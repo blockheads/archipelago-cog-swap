@@ -1,0 +1,9 @@
+[package]
+name = "acs-dedicated"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+iroh = "=1.3.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "sync", "time"] }
