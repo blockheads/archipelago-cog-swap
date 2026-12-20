@@ -466,7 +466,7 @@ mod tests {
             name: "Run".into(),
             host: "H".into(),
             room: RoomInfo {
-                server_address: "localhost:38281".into(),
+                server_address: "127.0.0.1:38281".into(),
                 has_password: false,
                 tunnel_enabled: false,
                 epoch: 1,

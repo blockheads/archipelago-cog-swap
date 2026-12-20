@@ -544,7 +544,7 @@ mod tests {
         fs::create_dir(patches.join("misc")).unwrap();
         fs::write(patches.join("misc/unrelated.txt"), b"private").unwrap();
         let pack = session
-            .build_published(&ap, None, "room", "localhost", false, false, false)
+            .build_published(&ap, None, "room", "127.0.0.1", false, false, false)
             .unwrap()
             .pack;
         assert_eq!(pack.files.len(), 3);

@@ -344,7 +344,7 @@ impl App {
                 UiMsg::Progress(t, f) => self.progress = Some((t, f)),
                 UiMsg::PackLoaded(p) => self.loaded_pack = Some(*p),
                 UiMsg::TunnelReady(t) => {
-                    self.push_log(format!("Tunnel open on localhost:{}", t.local_addr.port()));
+                    self.push_log(format!("Tunnel open on 127.0.0.1:{}", t.local_addr.port()));
                     self.tunnel = Some(t);
                 }
                 UiMsg::PickedFolder(kind, dir) => match kind {
@@ -608,7 +608,7 @@ impl App {
                     let _ = tx.send(UiMsg::PackLoaded(Box::new(p)));
                     if want_tunnel {
                         if let Ok(tun) = PeerTunnel::start(code.clone(), None, 38281) {
-                            connect_str = format!("localhost:{}", tun.local_addr.port());
+                            connect_str = format!("127.0.0.1:{}", tun.local_addr.port());
                             let _ = tx.send(UiMsg::TunnelReady(tun));
                         }
                     }
@@ -1643,7 +1643,7 @@ impl App {
         if let Some(pack) = self.loaded_pack.clone() {
             ui.add_space(6.0);
             let addr = match &self.tunnel {
-                Some(t) => format!("localhost:{}", t.local_addr.port()),
+                Some(t) => format!("127.0.0.1:{}", t.local_addr.port()),
                 None => pack.room.server_address.clone(),
             };
             ui.horizontal(|ui| {
@@ -2000,7 +2000,7 @@ impl App {
             .filter(|r| r.session.multidata_path().is_file())
         {
             let session = rh.session.clone();
-            let addr = format!("localhost:{}", rh.port);
+            let addr = format!("127.0.0.1:{}", rh.port);
             ui.horizontal(|ui| {
                 ui.label("Server");
                 ui.monospace(&addr);

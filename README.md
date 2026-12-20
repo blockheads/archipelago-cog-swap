@@ -33,7 +33,7 @@ For the command line, `acs update --check` reports availability and `acs update`
 3. Click **Start hosting**, click **Copy room code**, and send it to your friends.
 4. Drop your own `.yaml` onto the window if you're playing. Friends' `.yaml`s show up in **Players** automatically when they drop theirs.
 5. Review any pending dependencies, then click **Generate world**. Your server starts locally and friends auto-sync.
-6. For a mid-run change, have new or swapping players drop their `.yaml` and click **Remove** on anyone leaving. **Dry-run** previews the swap against the last saved progress. **Cog-Swap** runs the checks again before applying it. After a successful swap, reconnect to `localhost:38281`.
+6. For a mid-run change, have new or swapping players drop their `.yaml` and click **Remove** on anyone leaving. **Dry-run** previews the swap against the last saved progress. **Cog-Swap** runs the checks again before applying it. After a successful swap, reconnect to `127.0.0.1:38281`.
 
 ## Player files and setup
 
@@ -79,6 +79,6 @@ Keep the original `session_meta.json`, world, save, patches and game versions to
 1. **Host (Minecraft):** Opens `acs` → **Host** → **Start hosting** → sends room code to friend → drops `Minecraft.yaml` onto the window.
 2. **Friend (Forbidden Memories):** Opens `acs` → pastes room code → drops `Yu-Gi-Oh.Forbidden.Memories.yaml` onto the window. Their name appears on the host's screen and `fm.apworld` syncs automatically if it's in the host's `custom_worlds/`.
 3. **Host clicks Generate world:**
-   * Host gets `AP_..._P1_Host.apmc` in their session patches and selects their slot under **Play as**, then clicks **Launch with patch** → connects to `localhost:38281`.
-   * Friend clicks **Open Archipelago Launcher** → opens **BizHawk Client**, loads their Forbidden Memories ISO in BizHawk, and connects to `localhost:38281`.
-4. **Someone joins later:** New friend pastes the same room code and drops their `.yaml`. Host clicks **Cog-Swap**. Remaining checks rebalance across all players, everyone's existing checks/items stay intact, and everyone reconnects to `localhost:38281`.
+   * Host gets `AP_..._P1_Host.apmc` in their session patches and selects their slot under **Play as**, then clicks **Launch with patch** → connects to `127.0.0.1:38281`.
+   * Friend clicks **Open Archipelago Launcher** → opens **BizHawk Client**, loads their Forbidden Memories ISO in BizHawk, and connects to `127.0.0.1:38281`.
+4. **Someone joins later:** New friend pastes the same room code and drops their `.yaml`. Host clicks **Cog-Swap**. Remaining checks rebalance across all players, everyone's existing checks/items stay intact, and everyone reconnects to `127.0.0.1:38281`.

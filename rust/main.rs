@@ -129,7 +129,7 @@ enum Command {
         #[arg(long, hide = true)]
         peer_address: Option<SocketAddr>,
     },
-    /// Open a local TCP tunnel (default localhost:38281) over iroh to the host's MultiServer.
+    /// Open a local TCP tunnel (default 127.0.0.1:38281) over iroh to the host's MultiServer.
     Tunnel {
         /// Host room code (defaults to last joined code).
         code: Option<String>,
@@ -423,7 +423,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             eprintln!("  Session:   {}", host_session.dir.display());
             eprintln!("  Room Code: {room_code}");
             if tunnel_enabled {
-                eprintln!("  AP Server: tunneled over iroh (friends connect to localhost:38281 — zero port forwarding!)");
+                eprintln!("  AP Server: tunneled over iroh (friends connect to 127.0.0.1:38281 — zero port forwarding!)");
             } else {
                 eprintln!("  AP Server: {server_address}");
             }
@@ -730,7 +730,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                     match PeerTunnel::start(room_code.clone(), peer_address, tunnel_port) {
                         Ok(t) => {
                             eprintln!(
-                                "MultiServer tunnel active -> connect your game client to localhost:{}",
+                                "MultiServer tunnel active -> connect your game client to 127.0.0.1:{}",
                                 t.local_addr.port()
                             );
                             Some(t)
@@ -773,7 +773,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             let tunnel = PeerTunnel::start(room_code, peer_address, port)?;
             let local_port = tunnel.local_addr.port();
             eprintln!(
-                "Tunnel open -> connect your Archipelago game client to localhost:{local_port} (Ctrl-C to stop)"
+                "Tunnel open -> connect your Archipelago game client to 127.0.0.1:{local_port} (Ctrl-C to stop)"
             );
             while !archipelago_cog_swap::CANCELLED.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
