@@ -91,6 +91,7 @@ class Game:
         self.binary = binary.resolve(strict=True)
         self.lock = lock
         self.child = self.target = self.port = None
+        self.last_disconnect = None
 
     def running(self):
         return self.child is not None and self.child.returncode is None
@@ -137,6 +138,7 @@ class Game:
             await asyncio.gather(*tasks, return_exceptions=True)
             writer.close()
             if other:
+                self.last_disconnect = time.monotonic()
                 other.close()
 
     async def start(self, folder, seed):
@@ -703,6 +705,77 @@ async def request(room, token, reader, writer):
         writer.close()
 
 
+class Maintenance:
+    """Local to the service account. No update operation is exposed over iroh."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.app = Path(__file__).resolve().parent
+
+    @contextlib.contextmanager
+    def shared_lock(self):
+        # One independent descriptor per stream. The updater must hold the
+        # exclusive lock from its final idle check through startup or rollback.
+        with (self.runtime / "update.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+
+    @contextlib.contextmanager
+    def admission(self):
+        if not self.runtime:
+            yield True
+            return
+        with self.shared_lock() as locked:
+            yield locked and self.committed()
+
+    def committed(self):
+        base = self.runtime.parent
+        current = base / "current"
+        return self.app == (current.resolve() if current.is_symlink() else base)
+
+    def check_trial(self):
+        if self.runtime and not self.committed():
+            # If the updater died mid-trial, exit without ever admitting a
+            # player. The service manager will start the last committed build.
+            with self.shared_lock() as locked:
+                if locked:
+                    require(self.committed(), "Abandoned update trial.")
+
+    @contextlib.asynccontextmanager
+    async def probe(self, room, relay):
+        if not self.runtime:
+            yield
+            return
+
+        async def report(reader, writer):
+            game = room.game
+            live = room.state["live"] is not None
+            status = {
+                "app": str(self.app),
+                "pid": os.getpid(),
+                "revision": room.state["revision"],
+                "version": room.state["version"],
+                "ready": relay.returncode is None
+                and (not live or (game.running() and game.target == game.port)),
+                "idle": not room.writer.locked()
+                and room.job is None
+                and not room.journal.exists()
+                and (
+                    game.last_disconnect is None
+                    or time.monotonic() - game.last_disconnect >= 300
+                ),
+            }
+            writer.write(json.dumps(status).encode() + b"\n")
+            writer.close()
+
+        async with await asyncio.start_unix_server(report, self.runtime / "health"):
+            yield
+
+
 async def run(args, lock):
     root = args.room
     key, token = root / "key", root / "token"
@@ -717,15 +790,24 @@ async def run(args, lock):
     require(re.fullmatch(b"d1-[a-f0-9]{64}", secret), "Invalid Dedicated token file.")
     game = Game(args.server, lock)
     room = Room(root, game, args.address, args.ttl)
+    maintenance = Maintenance(args.update_dir)
     closing = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, closing.set)
 
     async def handle(reader, writer):
-        await request(room, secret, reader, writer)
+        with maintenance.admission() as admitted:
+            if admitted:
+                await request(room, secret, reader, writer)
+            else:
+                writer.close()
 
     async def tunnel(reader, writer):
-        await game.relay(reader, writer, secret)
+        with maintenance.admission() as admitted:
+            if admitted:
+                await game.relay(reader, writer, secret if args.tunnel else None)
+            else:
+                writer.close()
 
     relay = None
     try:
@@ -738,7 +820,7 @@ async def run(args, lock):
                 )
             else:
                 host, port = args.listen.rsplit(":", 1)
-                gate = await asyncio.start_server(game.relay, host, int(port))
+                gate = await asyncio.start_server(tunnel, host, int(port))
             service = await asyncio.start_unix_server(handle, sock, limit=8192)
             async with service, gate:
                 relay = await asyncio.create_subprocess_exec(
@@ -758,11 +840,13 @@ async def run(args, lock):
                     "Dedicated ready. Read the private code file in the room directory.",
                     flush=True,
                 )
-                while not closing.is_set():
-                    require(relay.returncode is None, "Transport stopped.")
-                    await room.tick()
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(closing.wait(), 0.5)
+                async with maintenance.probe(room, relay):
+                    while not closing.is_set():
+                        maintenance.check_trial()
+                        require(relay.returncode is None, "Transport stopped.")
+                        await room.tick()
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(closing.wait(), 0.5)
     finally:
         if relay and relay.returncode is None:
             relay.stdin.close()
@@ -788,6 +872,9 @@ def main():
     )
     parser.add_argument("--listen", help="Public game listener in address mode")
     parser.add_argument("--bind", help="Direct-only iroh UDP socket for local tests")
+    parser.add_argument(
+        "--update-dir", type=Path, help="Private service runtime for the local updater"
+    )
     parser.add_argument("--ttl", type=int, default=600)
     args = parser.parse_args()
     if args.tunnel and args.listen:

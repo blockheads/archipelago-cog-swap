@@ -49,6 +49,8 @@ jobs:
           mkdir -p dedicated
           cp "target/${{ matrix.target }}/dist/acs-dedicated" dedicated/
           cp vps/{room.py,dedicated.py,acs-dedicated.service,acs-dedicated-tunnel.service,run-tunneled,pull_backup.py,DEDICATED.md} dedicated/
+          cp vps/{update_dedicated.py,acs-dedicated-update.service,acs-dedicated-update.timer} dedicated/
+          cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "archipelago-cog-swap") | .version' > dedicated/VERSION
           cp -r vps/draft dedicated/
           tar -czf out/acs-dedicated-linux-x86_64.tar.gz -C dedicated .
       - uses: actions/upload-artifact@v4

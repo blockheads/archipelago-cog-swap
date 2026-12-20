@@ -1,0 +1,15 @@
+[Unit]
+Description=Check stable ACS Dedicated releases and update an idle room
+After=network-online.target
+ConditionPathExists=%h/acs-dedicated/VERSION
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB %h/acs-dedicated/update_dedicated.py
+TimeoutStartSec=15min
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+Nice=10
+MemoryMax=256M
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

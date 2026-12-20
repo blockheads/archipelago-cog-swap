@@ -3,10 +3,21 @@
 # inherit the same filesystem restrictions. Neither needs the old room files.
 set -eu
 umask 077
-base=$PWD
+base=$(pwd -P)
 room=${1:?room directory required}
 server=${2:?server directory required}
 mkdir -p "$room" "$base/run" "$server/logs"
+
+# Only try a candidate while a live updater holds the exclusive admission
+# lock. On reboot a leftover trial link never selects an unverified build.
+app=$base
+if [ -L "$base/current" ]; then app=$(realpath -e "$base/current"); fi
+if [ -L "$base/trial" ]; then
+    flock -s -n -E 75 "$base/run/update.lock" true || {
+        [ "$?" -eq 75 ] || exit 1
+        app=$(realpath -e "$base/trial")
+    }
+fi
 
 read=read-file,read-dir
 exec_read=$read,execute
@@ -29,5 +40,6 @@ if [ -d /run/systemd/resolve ]; then
     set -- "$@" --landlock-rule "path-beneath:$read:/run/systemd/resolve"
 fi
 exec env -i PATH=/usr/bin:/bin HOME="$base/run" TMPDIR="$base/run" LANG=C.UTF-8 \
-    "$@" -- "$base/venv/bin/python" -B "$base/dedicated.py" --room "$room" \
-    --transport "$base/acs-dedicated" --server "$server/ArchipelagoServer" --tunnel
+    "$@" -- "$base/venv/bin/python" -B "$app/dedicated.py" --room "$room" \
+    --transport "$app/acs-dedicated" --server "$server/ArchipelagoServer" --tunnel \
+    --update-dir "$base/run"

@@ -41,4 +41,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pyyaml pytest
-      - run: PYTHONPATH=engine pytest engine/tests/ vps/test_room.py vps/test_dedicated.py vps/test_pull_backup.py -v
+      - run: PYTHONPATH=engine pytest engine/tests/ vps/test_room.py vps/test_dedicated.py vps/test_pull_backup.py vps/test_update_dedicated.py -v

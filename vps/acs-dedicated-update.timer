@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for new stable ACS Dedicated releases hourly
+
+[Timer]
+OnStartupSec=5min
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

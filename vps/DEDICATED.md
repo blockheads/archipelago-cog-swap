@@ -41,8 +41,10 @@ Build from the checkout or extract the Dedicated distribution to `~/acs-dedicate
 
 ```sh
 cargo build --locked --release -p acs-dedicated
-mkdir -p ~/acs-dedicated
+mkdir -p -m 700 ~/acs-dedicated
 cp target/release/acs-dedicated vps/{room.py,dedicated.py,acs-dedicated.service,acs-dedicated-tunnel.service,run-tunneled,pull_backup.py,DEDICATED.md} ~/acs-dedicated/
+cp vps/{update_dedicated.py,acs-dedicated-update.service,acs-dedicated-update.timer} ~/acs-dedicated/
+cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "archipelago-cog-swap") | .version' > ~/acs-dedicated/VERSION
 cp -r vps/draft ~/acs-dedicated/
 cd ~/acs-dedicated
 python3 -m venv venv
@@ -65,6 +67,29 @@ systemctl --user daemon-reload
 systemctl --user enable --now acs-dedicated.service
 systemctl --user status acs-dedicated.service
 ```
+
+### Automatic updates for the tunneled service
+
+The optional Linux x86-64 timer checks [stable GitHub releases](https://github.com/blockheads/archipelago-cog-swap/releases) hourly and after startup. A branch push alone leaves the service running its installed version. Install the matching launcher and controller first. Run the following as the account that owns the tunneled service.
+
+```sh
+cd ~/acs-dedicated
+chmod 700 .
+test -S run/health
+python3 -IB update_dedicated.py --check
+install -m 600 acs-dedicated-update.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now acs-dedicated-update.timer
+systemctl --user start acs-dedicated-update.service
+systemctl --user list-timers acs-dedicated-update.timer
+journalctl --user -u acs-dedicated-update.service -n 20
+```
+
+The updater checks the package version, size and GitHub SHA-256 digest. It defers while a game connection, transfer or room job is open and for five minutes after a game disconnects. Players may briefly see an unavailable room during the restart. The new build must reopen the same room revision and game version, complete the server seed check for a live game and stay ready for five seconds. On startup failure the previous build restarts. The failing digest is skipped until another package appears. After correcting an environmental problem, remove `~/acs-dedicated/releases/rejected` to retry.
+
+The `current` link selects the verified runtime under `releases/`. Without that link the original installation is active. The timer updates the controller, transport, room helper and draft. The updater, systemd units, local launcher, Python environment, Archipelago installation and legacy managed room stay in place. Back up the room independently. To pause future checks, run `systemctl --user disable --now acs-dedicated-update.timer`.
+
+### Direct connections
 
 **Direct mode** works with clients that connect over a public TCP port. Supply `--listen 0.0.0.0:38282 --address your-pilot-host:38282` in place of `--tunnel`. For systemd use the supplied `acs-dedicated.service` and set `ACS_ADDRESS=your-pilot-host:38282` in `~/acs-dedicated/dedicated.env`. Use a separate account and check the firewall, game password and isolation before allowing the port. This unit listens on all IPv4 interfaces.
 
