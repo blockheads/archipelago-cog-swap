@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import random
+import re
 import shutil
 import tempfile
 import zipfile
@@ -1015,21 +1016,26 @@ def _publish_swap(
         # Keep the original patches alongside this epoch's save and multidata.
         if targets["patches"].exists():
             shutil.copytree(targets["patches"], backup / "patches")
-        replaced = []
-        try:
-            for key, dest in targets.items():
-                original = stage / f"old-{key}"
-                if dest.exists():
-                    dest.replace(original)
-                replaced.append((key, dest, original))
-                (stage / key).replace(dest)
-        except OSError:
-            for key, dest, original in reversed(replaced):
-                if dest.exists():
-                    dest.replace(stage / key)
-                if original.exists():
-                    original.replace(dest)
-            raise
+        _publish_staged(stage, targets)
+
+
+def _publish_staged(stage: Path, targets: dict[str, Path]) -> None:
+    """Keep the previous world in place if any part of publication fails."""
+    replaced = []
+    try:
+        for key, dest in targets.items():
+            original = stage / f"old-{key}"
+            if dest.exists():
+                dest.replace(original)
+            replaced.append((key, dest, original))
+            (stage / key).replace(dest)
+    except OSError:
+        for key, dest, original in reversed(replaced):
+            if dest.exists():
+                dest.replace(stage / key)
+            if original.exists():
+                original.replace(dest)
+        raise
 
 
 def run_cog_swap(
@@ -1049,7 +1055,12 @@ def run_cog_swap(
     specs = load_player_yamls(players_dir)
     if not specs:
         raise ValueError("Cannot swap to zero players.")
-    if "seed" not in meta:
+    if meta.get("seed") is None and "imported_from" in meta:
+        raise ValueError(
+            "This import lacks the original generation seed. Import the original AP ZIP "
+            "with its spoiler header or supply the original seed with acs import --seed."
+        )
+    if meta.get("seed") is None:
         raise ValueError("Missing original generation seed. Restore the matching session_meta.json.")
     diff = diff_roster(old, specs)
     players, remap, plan = _swap_plan(old, saved, meta, diff, seed)
@@ -1113,3 +1124,190 @@ def run_cog_swap(
         _publish_swap(out_dir, meta_path, meta, version, generated, new_save, patches, backup)
         report.update(multidata=str(md_out), save=str(save_out), backup_dir=str(backup))
         return report
+
+
+def _find_player_yaml(name: str, game: str, search_dirs: list[Path]) -> dict[str, Any] | None:
+    """Finds the YAML document whose name and game match an existing slot."""
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for path in sorted(d.iterdir()):
+            if path.is_symlink() or not (path.is_file() and path.suffix.lower() in (".yaml", ".yml")):
+                continue
+            try:
+                docs = [doc for doc in yaml.safe_load_all(path.read_text(encoding="utf-8"))]
+            except (OSError, yaml.YAMLError, UnicodeDecodeError):
+                continue
+            for doc in docs:
+                if not isinstance(doc, dict) or str(doc.get("name", "")).strip() != name:
+                    continue
+                try:
+                    if _extract_game_name(doc) == game:
+                        return doc
+                except ValueError:
+                    continue
+    return None
+
+
+def import_existing_game(
+    game_path: Path,
+    save_path: Path | None,
+    yaml_dirs: list[Path],
+    players_dir: Path,
+    out_dir: Path,
+    meta_path: Path,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Copies a multiworld generated outside acs (AP_*.zip or .archipelago, plus its .apsave)
+    into the session so it can be hosted and cog-swapped. The originals are only read.
+
+    Every player slot needs its original YAML (same name and game) so later cog-swaps can
+    regenerate that player's world; they are looked up in `players_dir` and `yaml_dirs`.
+    """
+    game_path = game_path.resolve()
+    if not game_path.is_file():
+        raise ValueError(f"Game file not found: {game_path}")
+    if save_path is None:
+        sibling = game_path.with_suffix(".apsave")
+        save_path = sibling if sibling.is_file() else None
+    elif not save_path.is_file():
+        raise ValueError(f"Save file not found: {save_path}")
+
+    if game_path.suffix.lower() not in {".zip", ".archipelago"}:
+        raise ValueError("Choose an AP ZIP or .archipelago file.")
+    for original in (game_path, save_path):
+        if original and (original.resolve() in {
+            (out_dir / "current.archipelago").resolve(), (out_dir / "current.apsave").resolve(),
+            meta_path.resolve(),
+        } or original.resolve().is_relative_to((out_dir / "patches").resolve())):
+            raise ValueError("Import into a separate session to preserve the original files.")
+
+    _, multidata = load_multidata(game_path)
+    old_save = load_apsave(save_path, multidata, env=None)
+    if save_path is not None and old_save.get("seed_name") not in (None, multidata.get("seed_name")):
+        raise ValueError(
+            f"{save_path.name} belongs to seed {old_save.get('seed_name')}, "
+            f"not {multidata.get('seed_name')}."
+        )
+
+    if save_path and old_save.get("connect_names") != multidata.get("connect_names"):
+        raise ValueError("The save's player connections do not match this multiworld.")
+    slot_info = multidata.get("slot_info", {})
+    slots = {
+        sid: ng
+        for sid, ng in extract_slot_info(multidata).items()
+        if int(getattr(slot_info.get(sid), "type", 1)) == 1
+    }
+    search = [players_dir, *yaml_dirs]
+    found: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    for _sid, (name, game) in sorted(slots.items()):
+        doc = _find_player_yaml(name, game, search)
+        if doc is None:
+            missing.append(f"{name} ({game})")
+        else:
+            found[name] = doc
+    if missing:
+        raise ValueError(
+            "This game was generated without acs, so it needs each player's original .yaml "
+            "(same name and game) to cog-swap later. Missing: "
+            + ", ".join(missing)
+            + ". Drop those .yaml files onto the window (or put them next to the game file), "
+            "then import again."
+        )
+
+    if not slots:
+        raise ValueError("The imported game has no player slots.")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    players_dir.mkdir(parents=True, exist_ok=True)
+    staged = {s.name: s.game for s in load_player_yamls(players_dir)}
+    md = out_dir / "current.archipelago"
+    sv = out_dir / "current.apsave"
+    targets = {"world": md, "save": sv, "patches": out_dir / "patches", "meta": meta_path}
+    with tempfile.TemporaryDirectory(prefix=".acs-import-", dir=out_dir) as tmp:
+        stage = Path(tmp)
+        if zipfile.is_zipfile(game_path):
+            with zipfile.ZipFile(game_path) as archive:
+                worlds = [n for n in archive.namelist() if n.endswith(".archipelago")]
+                if len(worlds) != 1:
+                    raise ValueError("Expected exactly one multiworld in the AP ZIP.")
+                member = worlds[0]
+                # The public seed name is a random draw, not the generator input.
+                # Read only the first line of the matching, host-only spoiler.
+                spoiler = member.removesuffix(".archipelago") + "_Spoiler.txt"
+                if spoiler in archive.namelist():
+                    with archive.open(spoiler) as f:
+                        match = re.search(rb"\bSeed:\s*(\d+)\s*$", f.readline(1024))
+                    if match:
+                        original = int(match[1])
+                        if seed is not None and original != seed:
+                            raise ValueError("The supplied seed disagrees with the archive's seed.")
+                        seed = original
+                with archive.open(member) as src, (stage / "world").open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+            patches = extract_player_files(game_path, stage / "patches", slots)
+        else:
+            shutil.copyfile(game_path, stage / "world")
+            (stage / "patches").mkdir()
+            patches = []
+        if save_path:
+            shutil.copyfile(save_path, stage / "save")
+        else:
+            save_apsave(stage / "save", old_save)
+
+        reserved = {p.name.casefold() for p in players_dir.iterdir()}
+        for name, doc in found.items():
+            if name in staged:
+                if staged[name] != _extract_game_name(doc):
+                    raise ValueError(f"A different game is already staged for {name}.")
+                continue
+            safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
+            if re.fullmatch(r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])", safe):
+                safe = "_" + safe
+            filename = f"{safe}.yaml"
+            n = 1
+            while filename.casefold() in reserved:
+                n += 1
+                filename = f"{safe}_{n}.yaml"
+            reserved.add(filename.casefold())
+            targets[filename] = players_dir / filename
+            (stage / filename).write_text(
+                yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8"
+            )
+
+        meta = {
+            "epoch": 1,
+            "seed": seed,
+            "seed_name": multidata.get("seed_name"),
+            "imported_from": str(game_path),
+            "players": {
+                name: {"game": game, "player_seed": seed, "yaml": found[name]}
+                for name, game in slots.values()
+            },
+            "history": [{"epoch": 1, "event": "import", "players": list(found)}],
+        }
+        save_meta(stage / "meta", meta)
+        if md.exists() or sv.exists() or meta_path.exists() or (
+            targets["patches"].is_dir() and any(targets["patches"].iterdir())
+        ):
+            backups = out_dir / "backups"
+            backups.mkdir(exist_ok=True)
+            backup = Path(tempfile.mkdtemp(prefix="pre_import_", dir=backups))
+            backup_session_files(backup, md, sv, meta_path)
+            if targets["patches"].is_dir():
+                shutil.copytree(targets["patches"], backup / "patches", symlinks=True)
+        _publish_staged(stage, targets)
+
+    return {
+        "epoch": 1,
+        "seed_name": meta["seed_name"],
+        "multidata": str(md),
+        "save": str(sv),
+        "patches": [{"file": p["file"], "path": str(targets["patches"] / p["file"])} for p in patches],
+        "players": [{"name": n, "game": g} for n, g in slots.values()],
+        "warnings": [] if seed is not None else [
+            "Hosting is available. Cog-Swap requires the original generation seed. "
+            "Use an AP ZIP containing its spoiler header or acs import --seed."
+        ],
+    }

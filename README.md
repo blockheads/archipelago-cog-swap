@@ -72,6 +72,12 @@ Some patches, including Pokémon XD, record which checks give local items. If to
 
 Keep the original `session_meta.json`, world, save, patches and game versions together. A swap stops if a continuing player's check IDs, world settings, connection identity or patch would be incompatible. This can happen when a game embeds a slot number in its patch. Race seeds and item-link groups are unsupported. Swaps cannot repair a world damaged by a previous reshuffle. Successful swaps keep the previous session files under `backups/`.
 
+## Hosting an existing game
+
+Select an empty session, click **Start hosting** and choose **Import game**. Pick the original `AP_*.zip` to bring in the world and player files together. A standalone `.archipelago` contains only the world. ACS copies the adjacent matching `.apsave` when present. Keep the originals. ACS looks for the matching player names and games in your session's `Players/`, beside the game file, in a neighboring `Players/` or `players/` directory and in Archipelago’s configured player folder.
+
+The command line supports `acs import AP_123.zip my_session --save path/to/game.apsave`. The original numeric generation seed is required for swaps. ACS reads it from the first line of the ZIP’s spoiler file and keeps the spoiler out of the pack. If that header is missing, you can still host the game. To enable swaps supply the original generator input with `--seed` at import. The room’s public seed name is a different number.
+
 ## Examples
 
 ### Minecraft (Host) + Yu-Gi-Oh! Forbidden Memories (Friend)

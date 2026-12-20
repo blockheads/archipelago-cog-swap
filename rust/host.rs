@@ -338,6 +338,35 @@ impl HostSession {
         )
     }
 
+    /// Imports a game generated outside acs (`AP_*.zip` or `.archipelago`, plus its `.apsave`)
+    /// as this session's current world. The original files are only read. Player YAMLs are
+    /// looked up in `Players/`, next to the game file, and in the Archipelago Players folder.
+    pub fn import_game(
+        &self,
+        ap_env: &ApEnv,
+        engine: &EngineRunner,
+        game: &Path,
+        save: Option<&Path>,
+        seed: Option<u128>,
+    ) -> Result<GenerateResult> {
+        let mut yaml_dirs = vec![];
+        if let Some(parent) = game.parent() {
+            yaml_dirs.push(parent.to_path_buf());
+            yaml_dirs.push(parent.join("Players"));
+            yaml_dirs.push(parent.join("players"));
+        }
+        yaml_dirs.push(ap_env.players.clone());
+        engine.import_game(
+            game,
+            save,
+            seed,
+            &yaml_dirs,
+            &self.players_dir(),
+            &self.dir,
+            &self.meta_path(),
+        )
+    }
+
     pub fn cog_swap(
         &self,
         ap_env: &ApEnv,
@@ -350,7 +379,7 @@ impl HostSession {
             return Err(Error::new(
                 "missing_multidata",
                 format!(
-                    "No current.archipelago found in {}. Run `acs generate` first.",
+                    "No current.archipelago found in {}. Run `acs generate` (or `acs import <game>`) first.",
                     self.dir.display()
                 ),
             ));

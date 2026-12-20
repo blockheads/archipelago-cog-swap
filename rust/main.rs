@@ -99,6 +99,20 @@ enum Command {
         #[arg(long)]
         seed: Option<u64>,
     },
+    /// Import a game generated outside acs (AP_*.zip or .archipelago, plus its .apsave) into
+    /// <session> so it can be hosted and cog-swapped. The original files are not modified.
+    Import {
+        /// The AP_*.zip or .archipelago file.
+        game: PathBuf,
+        #[arg(default_value = "acs_session")]
+        session: PathBuf,
+        /// Original numeric generator seed, for games without the AP spoiler header.
+        #[arg(long)]
+        seed: Option<u128>,
+        /// The game's .apsave (defaults to the .apsave next to the game file, if any).
+        #[arg(long)]
+        save: Option<PathBuf>,
+    },
     /// Rebalance an existing session (.archipelago + .apsave) against <session>/Players/*.yaml.
     CogSwap {
         #[arg(default_value = "acs_session")]
@@ -349,6 +363,30 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                     "Generated seed {:?} (epoch {}) -> {}",
                     res.seed_name, res.epoch, res.multidata
                 );
+            }
+            Ok(json!(res))
+        }
+
+        Command::Import {
+            game,
+            session,
+            save,
+            seed,
+        } => {
+            let ap_env = resolve_ap(&settings)?;
+            let engine = resolve_engine(&settings, &ap_env)?;
+            let host_session = HostSession::open(&session)?;
+            let res = host_session.import_game(&ap_env, &engine, &game, save.as_deref(), seed)?;
+            if interactive {
+                eprintln!(
+                    "Imported seed {:?} ({} players) -> {}",
+                    res.seed_name,
+                    res.players.len(),
+                    res.multidata
+                );
+                for warning in &res.warnings {
+                    eprintln!("{warning}");
+                }
             }
             Ok(json!(res))
         }

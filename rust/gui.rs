@@ -38,6 +38,7 @@ enum PickKind {
     StoreFolder,
     SessionFolder,
     ClientFiles,
+    ImportGame,
     Install(PlayerFile),
 }
 
@@ -367,11 +368,13 @@ impl App {
                     }
                     _ => {}
                 },
-                UiMsg::PickedFiles(kind, paths) => {
-                    if let PickKind::ClientFiles = kind {
-                        self.send_files(ctx, paths);
+                UiMsg::PickedFiles(kind, paths) => match kind {
+                    PickKind::ClientFiles => self.send_files(ctx, paths),
+                    PickKind::ImportGame if paths.len() == 1 && self.busy.is_none() => {
+                        self.run_host_generate_async(ctx, paths.into_iter().next());
                     }
-                }
+                    _ => {}
+                },
                 UiMsg::YamlUploaded(name) => {
                     self.busy = None;
                     self.progress = None;
@@ -482,17 +485,30 @@ impl App {
                 repaint.request_repaint();
                 return;
             };
+            let importing = matches!(kind, PickKind::ImportGame);
             let picked: Vec<PathBuf> = rt.block_on(async move {
-                rfd::AsyncFileDialog::new()
-                    .set_title(title)
-                    .add_filter(
-                        "Player files",
-                        &["yaml", "yml", "apworld", "json", "txt", "xml", "csv"],
-                    )
-                    .pick_files()
-                    .await
-                    .map(|files| files.iter().map(|h| h.path().to_path_buf()).collect())
-                    .unwrap_or_default()
+                let dialog = rfd::AsyncFileDialog::new().set_title(title);
+                if importing {
+                    dialog
+                        .add_filter("Archipelago game", &["zip", "archipelago"])
+                        .pick_file()
+                        .await
+                        .into_iter()
+                        .map(|h| h.path().to_path_buf())
+                        .collect()
+                } else {
+                    dialog
+                        .add_filter(
+                            "Player files",
+                            &["yaml", "yml", "apworld", "json", "txt", "xml", "csv"],
+                        )
+                        .pick_files()
+                        .await
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|h| h.path().to_path_buf())
+                        .collect()
+                }
             });
             if !picked.is_empty() {
                 let _ = tx.send(UiMsg::PickedFiles(kind, picked));
@@ -1080,7 +1096,9 @@ impl App {
         }
     }
 
-    fn run_host_generate_async(&mut self, ctx: &egui::Context) {
+    /// Generates a new world from `Players/`, or with `import` set, imports an existing game
+    /// (AP_*.zip / .archipelago + its .apsave) generated outside acs. Restarts the server either way.
+    fn run_host_generate_async(&mut self, ctx: &egui::Context, import: Option<PathBuf>) {
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
             Err(e) => {
@@ -1113,7 +1131,11 @@ impl App {
             )
         });
 
-        self.busy = Some("Generating world...".into());
+        self.busy = Some(if import.is_some() {
+            "Importing game...".into()
+        } else {
+            "Generating world...".into()
+        });
         self.error = None;
         let tx = self.tx.clone();
         let repaint = ctx.clone();
@@ -1127,7 +1149,24 @@ impl App {
                         }
                     }
                 }
-                let gen = session.generate(&ap_env, &engine, None)?;
+                let gen = match &import {
+                    Some(game) => session.import_game(&ap_env, &engine, game, None, None),
+                    None => session.generate(&ap_env, &engine, None),
+                };
+                let gen = gen.inspect_err(|_| {
+                    if let Some((_, sup_arc, ..)) = &host_ctx {
+                        if let Ok(mut guard) = sup_arc.lock() {
+                            if let Some(sup) = guard.as_mut() {
+                                let _ = sup.start();
+                            }
+                        }
+                    }
+                })?;
+                let verb = if import.is_some() {
+                    "Imported game"
+                } else {
+                    "Generated world"
+                };
                 let mut pack_out = None;
                 let mut logs_out = None;
                 if let Some((shared, sup_arc, pname, port, pw)) = host_ctx {
@@ -1170,7 +1209,11 @@ impl App {
                     pack_out = Some(Box::new(shared.current_pack()));
                 }
                 Ok((
-                    format!("Generated world ({} players).", gen.players.len()),
+                    format!(
+                        "{verb} ({} players). {}",
+                        gen.players.len(),
+                        gen.warnings.join(" ")
+                    ),
                     pack_out,
                     logs_out,
                 ))
@@ -1969,7 +2012,21 @@ impl App {
                     .add_enabled(idle && has_players, egui::Button::new("Generate world"))
                     .clicked()
                 {
-                    self.run_host_generate_async(ctx);
+                    self.run_host_generate_async(ctx, None);
+                }
+                if ui
+                    .add_enabled(idle, egui::Button::new("Import game"))
+                    .on_hover_text(
+                        "Host a game generated outside acs: pick its AP_*.zip or .archipelago. \
+                         Its .apsave next to it keeps everyone's progress. Originals aren't changed.",
+                    )
+                    .clicked()
+                {
+                    self.pick_files_async(
+                        ctx,
+                        PickKind::ImportGame,
+                        "Choose an existing game (AP_*.zip or .archipelago)",
+                    );
                 }
             } else {
                 if ui

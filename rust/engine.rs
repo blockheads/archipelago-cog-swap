@@ -38,6 +38,8 @@ pub struct GenerateResult {
     #[serde(default)]
     pub patches: Vec<GeneratedPatch>,
     #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
     pub players: Vec<GeneratedPlayer>,
 }
 
@@ -240,6 +242,51 @@ impl EngineRunner {
         ];
         if let Some(sd) = &seed_s {
             args.extend(["--seed", sd.as_str()]);
+        }
+        self.run(&args)
+    }
+
+    /// Copies a multiworld generated outside acs (and its `.apsave`) into the session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_game(
+        &self,
+        game: &Path,
+        save: Option<&Path>,
+        seed: Option<u128>,
+        yaml_dirs: &[PathBuf],
+        players_dir: &Path,
+        out_dir: &Path,
+        meta: &Path,
+    ) -> Result<GenerateResult> {
+        let game_s = game.to_string_lossy();
+        let sv_s = save.map(|p| p.to_string_lossy().into_owned());
+        let pl_s = players_dir.to_string_lossy();
+        let out_s = out_dir.to_string_lossy();
+        let meta_s = meta.to_string_lossy();
+        let dirs: Vec<String> = yaml_dirs
+            .iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
+        let mut args: Vec<&str> = vec![
+            "import",
+            "--game",
+            &game_s,
+            "--players-dir",
+            &pl_s,
+            "--out-dir",
+            &out_s,
+            "--meta",
+            &meta_s,
+        ];
+        if let Some(s) = &sv_s {
+            args.extend(["--save", s.as_str()]);
+        }
+        let seed_s = seed.map(|n| n.to_string());
+        if let Some(seed) = seed_s.as_deref() {
+            args.extend(["--seed", seed]);
+        }
+        for d in &dirs {
+            args.extend(["--yaml-dir", d.as_str()]);
         }
         self.run(&args)
     }
