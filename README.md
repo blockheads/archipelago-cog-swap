@@ -22,9 +22,9 @@ For the command line, `acs update --check` reports availability and `acs update`
 1. Open `acs` (on Linux, mark it executable first).
 2. Make sure **Archipelago folder** points to your Archipelago / MultiworldGG install.
 3. Paste the **Room code** from the host.
-4. Drag & drop your `.yaml` onto the window. It sends your `.yaml` to the host and auto-syncs all `.apworld`s and your patch file once the world is generated.
-5. Click **Copy** (`localhost:38281`) and **Launch Archipelago**, then connect your game client to `localhost:38281`. Keep `acs` open while playing.
-6. Click **Restore** when you're done to put your original files back.
+4. Drop your player YAML to send it to the host and select your slot. If your slot already exists, you can click your name in the roster instead.
+5. Click **Copy** to get the server address. Use **Launch with patch** or follow your slot’s setup instructions. Keep ACS open while playing.
+6. Click **Restore** when you're done to put your original Archipelago files back.
 
 ## Hosting a game
 
@@ -32,8 +32,35 @@ For the command line, `acs update --check` reports availability and `acs update`
 2. Point **Archipelago folder** at your Archipelago / MultiworldGG install.
 3. Click **Start hosting**, click **Copy room code**, and send it to your friends.
 4. Drop your own `.yaml` onto the window if you're playing. Friends' `.yaml`s show up in **Players** automatically when they drop theirs.
-5. Click **Generate world**. Your server starts locally and friends auto-sync.
+5. Review any pending dependencies, then click **Generate world**. Your server starts locally and friends auto-sync.
 6. For a mid-run change, have new or swapping players drop their `.yaml` and click **Remove** on anyone leaving. **Dry-run** previews the swap against the last saved progress. **Cog-Swap** runs the checks again before applying it. After a successful swap, reconnect to `localhost:38281`.
+
+## Player files and setup
+
+Use **Send files** or drop one player YAML with any required dependencies. **Include matching custom .apworld** looks for the game in your local `custom_worlds`. You can also select a world explicitly. For game data, select a JSON, TXT, CSV or XML file from its game-specific folder inside Archipelago. For example, `sm64hack_jsons/custom_jsons/course.json` keeps that path on the host.
+
+The host sees YAMLs in **Players** and dependencies in **Files awaiting review**. Use **Inspect files**, then **Install** or **Reject**. Only install worlds from trusted people. Archipelago runs their Python code and ACS shares installed worlds with the room. An upload cannot replace a different installed dependency. Incoming files stay under the session’s `.acs-inbox/` until reviewed.
+
+The room shares custom worlds and optional YAML templates before you choose a slot. Selecting a player syncs their generated patches, mod archives and companion files to `acs_patches/` with nested folders intact. ACS uses AP’s slot numbers and container metadata. Unknown files, spoilers, server saves and base games stay out of the pack. Slot selection controls downloads. Anyone with the room code can choose a player, so only share it with trusted friends.
+
+On the host, use **Play as** to choose your own slot. **Launch with patch** uses a local working copy under the session’s `play/` so client-generated files stay separate from the shared patches. Both screens show game instructions and a **Setup guide** link.
+
+* For [Factorio](https://archipelago.gg/tutorial/Factorio/setup_en), click **Install mod** and choose the game’s `mods` directory. ACS copies the seed ZIP intact.
+* For [Civilization VI](https://archipelago.gg/tutorial/Civilization%20VI/setup_en), install the base mod first. Click **Back up and install** and select `civilization_archipelago_mod`. ACS saves any replaced files in an adjacent backup folder and installs the five seed files.
+* For [Kingdom Hearts](https://github.com/ArchipelagoMW/Archipelago/blob/main/worlds/kh1/docs/kh1_en.md), give the ZIP and your extracted game data to `mod_generator.exe`, then install the generated mod through OpenKH. For [Kingdom Hearts 2](https://archipelago.gg/tutorial/Kingdom%20Hearts%202/setup_en), import the seed ZIP directly through OpenKH.
+
+Supply your own ROMs, game installs and saves locally. **Restore** reverses the synced files inside Archipelago. It leaves separately installed game mods and host-approved dependencies in place.
+
+### Command line
+
+```sh
+acs push-yaml Alice.yaml ROOM_CODE --with-world
+acs push-file my_game.apworld ROOM_CODE
+acs push-file course.json ROOM_CODE --path sm64hack_jsons/custom_jsons/course.json
+acs join ROOM_CODE --slot "Blue Fox" --watch
+```
+
+The host can list pending files with `/inbox` and use `/accept <file>` or `/reject <file>` with the displayed relative path. File limits are 512 KiB per YAML, 128 MiB per custom world and 16 MiB per data file.
 
 ## How swaps protect progression
 
@@ -52,6 +79,6 @@ Keep the original `session_meta.json`, world, save, patches and game versions to
 1. **Host (Minecraft):** Opens `acs` → **Host** → **Start hosting** → sends room code to friend → drops `Minecraft.yaml` onto the window.
 2. **Friend (Forbidden Memories):** Opens `acs` → pastes room code → drops `Yu-Gi-Oh.Forbidden.Memories.yaml` onto the window. Their name appears on the host's screen and `fm.apworld` syncs automatically if it's in the host's `custom_worlds/`.
 3. **Host clicks Generate world:**
-   * Host gets `AP_..._P1_Host.apmc` in their session patches and clicks **Launch Archipelago** (opens the `.apmc` directly in Minecraft Client) → connects to `localhost:38281`.
-   * Friend clicks **Launch Archipelago** → opens **BizHawk Client**, loads their Forbidden Memories ISO in BizHawk, and connects to `localhost:38281`.
+   * Host gets `AP_..._P1_Host.apmc` in their session patches and selects their slot under **Play as**, then clicks **Launch with patch** → connects to `localhost:38281`.
+   * Friend clicks **Open Archipelago Launcher** → opens **BizHawk Client**, loads their Forbidden Memories ISO in BizHawk, and connects to `localhost:38281`.
 4. **Someone joins later:** New friend pastes the same room code and drops their `.yaml`. Host clicks **Cog-Swap**. Remaining checks rebalance across all players, everyone's existing checks/items stay intact, and everyone reconnects to `localhost:38281`.

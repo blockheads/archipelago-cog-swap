@@ -9,9 +9,10 @@ use archipelago_cog_swap::{
     host::{self, HostSession, StagedYaml},
     pack::{FileKind, Pack, PlayerSummary},
     peer::{self, PeerServer, PeerTunnel, RoomCode, SharedState, YamlInbox},
+    play::{self, Action, PlayerFile},
     server::{ServerConfig, ServerSupervisor},
     store::Store,
-    sync, Error, Result, CANCELLED,
+    sync, uploads, Error, Result, CANCELLED,
 };
 use eframe::egui;
 use std::{
@@ -36,7 +37,8 @@ enum PickKind {
     ApFolder,
     StoreFolder,
     SessionFolder,
-    ClientYaml,
+    ClientFiles,
+    Install(PlayerFile),
 }
 
 enum UiMsg {
@@ -100,6 +102,8 @@ struct App {
     // Play
     room_code_input: String,
     slot_str: String,
+    include_world: bool,
+    pending_files: Vec<String>,
     loaded_pack: Option<Pack>,
     tunnel: Option<PeerTunnel>,
     watching: bool,
@@ -114,6 +118,7 @@ struct App {
     staged_yamls: Vec<StagedYaml>,
     removed_yamls: Vec<StagedYaml>,
     host_pack: Option<Pack>,
+    host_slot: String,
     console_input: String,
     running_host: Option<RunningHost>,
 
@@ -227,6 +232,8 @@ impl App {
             mode: Mode::Play,
             updates: Updates::Idle,
             room_code_input: settings.last_code.clone().unwrap_or_default(),
+            include_world: false,
+            pending_files: Vec::new(),
             slot_str: settings.slot_name.clone().unwrap_or_default(),
             python_str: settings
                 .python
@@ -250,6 +257,7 @@ impl App {
             staged_yamls: vec![],
             removed_yamls: vec![],
             host_pack: None,
+            host_slot: String::new(),
             console_input: String::new(),
             running_host: None,
             busy: None,
@@ -340,6 +348,10 @@ impl App {
                     self.tunnel = Some(t);
                 }
                 UiMsg::PickedFolder(kind, dir) => match kind {
+                    PickKind::Install(file) => match file.install(&dir) {
+                        Ok(msg) => self.set_ok(msg),
+                        Err(e) => self.set_err(e.message),
+                    },
                     PickKind::ApFolder => {
                         self.ap_root_str = dir.to_string_lossy().into_owned();
                         self.save_settings();
@@ -356,10 +368,8 @@ impl App {
                     _ => {}
                 },
                 UiMsg::PickedFiles(kind, paths) => {
-                    if let PickKind::ClientYaml = kind {
-                        if let Some(first) = paths.into_iter().next() {
-                            self.upload_yaml_file(ctx, first);
-                        }
+                    if let PickKind::ClientFiles = kind {
+                        self.send_files(ctx, paths);
                     }
                 }
                 UiMsg::YamlUploaded(name) => {
@@ -459,8 +469,8 @@ impl App {
         });
     }
 
-    /// Opens an OS YAML file picker inside a Tokio runtime on a background thread.
-    fn pick_yaml_async(&self, ctx: &egui::Context, kind: PickKind, title: &'static str) {
+    /// Opens an OS file picker inside a Tokio runtime on a background thread.
+    fn pick_files_async(&self, ctx: &egui::Context, kind: PickKind, title: &'static str) {
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
@@ -475,10 +485,13 @@ impl App {
             let picked: Vec<PathBuf> = rt.block_on(async move {
                 rfd::AsyncFileDialog::new()
                     .set_title(title)
-                    .add_filter("Archipelago YAML", &["yaml", "yml"])
-                    .pick_file()
+                    .add_filter(
+                        "Player files",
+                        &["yaml", "yml", "apworld", "json", "txt", "xml", "csv"],
+                    )
+                    .pick_files()
                     .await
-                    .map(|h| vec![h.path().to_path_buf()])
+                    .map(|files| files.iter().map(|h| h.path().to_path_buf()).collect())
                     .unwrap_or_default()
             });
             if !picked.is_empty() {
@@ -531,6 +544,7 @@ impl App {
 
     fn refresh_host_roster(&mut self) {
         if let Ok(sess) = HostSession::open(&PathBuf::from(self.session_dir_str.trim())) {
+            self.pending_files = uploads::pending(&sess.players_dir()).unwrap_or_default();
             self.staged_yamls = sess.list_staged_yamls().unwrap_or_default();
             self.removed_yamls = sess.list_removed_yamls().unwrap_or_default();
             if let Some(rh) = &self.running_host {
@@ -668,76 +682,209 @@ impl App {
         }
     }
 
-    /// Finds the synced patch file (e.g. `.apmc`, `.apz5`, `.apbp`) for the player's slot.
-    fn synced_patch_for_slot(&self) -> Option<PathBuf> {
-        let ap_env = self.resolved_ap_env().ok()?;
-        let pack = self.loaded_pack.as_ref()?;
-        let patches: Vec<(&Option<String>, PathBuf)> = pack
-            .files
+    fn ui_slot(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        pack: &Pack,
+        host: Option<&HostSession>,
+    ) {
+        let Ok(ap) = self.resolved_ap_env() else {
+            return;
+        };
+        let slot = if host.is_some() {
+            &self.host_slot
+        } else {
+            &self.slot_str
+        };
+        let player = pack
+            .room
+            .active_players
             .iter()
+            .find(|p| fold(&p.name) == fold(slot.trim()));
+        let game = player.map(|p| p.game.as_str()).unwrap_or_default();
+        let dir = host
+            .map(HostSession::patches_dir)
+            .unwrap_or_else(|| ap.patches.clone());
+        let bundle: Vec<_> = sync::select_entries(pack, Some(slot))
+            .into_iter()
             .filter(|e| e.kind == FileKind::Patch)
-            .map(|e| (&e.slot_name, ap_env.root.join(&e.path)))
-            .filter(|(_, p)| p.is_file())
+            .filter_map(|e| PlayerFile::new(&dir, e, game))
             .collect();
-        if patches.is_empty() {
-            return None;
+        let idle = self.busy.is_none();
+        if !game.is_empty() || !bundle.is_empty() {
+            let (hint, url) = play::guide(game, !bundle.is_empty());
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("{slot} · {game}"));
+                ui.hyperlink_to("Setup guide", url);
+                if ui.button("Copy slot").clicked() {
+                    ctx.copy_text(slot.to_owned());
+                }
+            });
+            ui.label(hint);
+        } else if !pack.room.active_players.is_empty() {
+            ui.weak("Select your player to see setup instructions and files.");
         }
-        let wanted = self.slot_str.trim();
-        if !wanted.is_empty() {
-            if let Some((_, p)) = patches
-                .iter()
-                .find(|(s, _)| s.as_deref().is_some_and(|n| fold(n) == fold(wanted)))
+
+        let mut launch = None;
+        let mut open_launcher = false;
+        let complete = bundle.iter().all(|f| f.path.is_file());
+        for file in &bundle {
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(&file.rel);
+                if !file.path.is_file() {ui.weak("Waiting for sync");return;}
+                if ui.small_button("Copy path").clicked() {
+                    ctx.copy_text(file.path.display().to_string());
+                }
+                match file.action {
+                    Action::Patch => {
+                        if ui.add_enabled(idle && complete, egui::Button::new("Launch with patch")).clicked() {
+                            launch = Some(file);
+                        }
+                    }
+                    Action::Factorio | Action::CivVI => {
+                        let (label, title) = if file.action == Action::Factorio {
+                            ("Install mod...", "Choose the Factorio mods folder")
+                        } else {
+                            ("Back up and install...", "Choose the civilization_archipelago_mod folder")
+                        };
+                        if ui.add_enabled(idle,egui::Button::new(label)).on_hover_text("Install only trusted mods. Game files outside AP stay installed after Restore.").clicked() {
+                            self.pick_folder_async(ctx, PickKind::Install(file.clone()),title);
+                        }
+                    }
+                    Action::External | Action::Data => {}
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(idle, egui::Button::new("Open Archipelago Launcher"))
+                .clicked()
             {
-                return Some(p.clone());
+                open_launcher = true;
+            }
+            if ui.button("Patches").clicked() {
+                if let Err(e) = ap_env::open_folder(&dir) {
+                    self.set_err(e.message);
+                }
+            }
+        });
+        if launch.is_some() || open_launcher {
+            let patch = launch
+                .map(|file| file.launch_path(host.map(|h| h.dir.as_path()), &bundle))
+                .transpose();
+            match patch.and_then(|p| ap.launch_launcher(p.as_deref())) {
+                Ok(()) => self.set_ok("Launched Archipelago."),
+                Err(e) => self.set_err(e.message),
             }
         }
-        if patches.len() == 1 {
-            return Some(patches[0].1.clone());
-        }
-        None
     }
 
-    fn upload_yaml_file(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let code = match RoomCode::parse(self.room_code_input.trim()) {
-            Ok(c) => c,
-            Err(_) => {
-                self.set_err("Paste the host's room code first.");
+    /// Republishes the host's synced files (e.g. after a friend's .apworld arrived).
+    fn resync_files(&mut self) {
+        if let (Ok(ap_env), Some(rh)) = (self.resolved_ap_env(), self.running_host.as_ref()) {
+            let eng = self.resolved_engine(&ap_env).ok();
+            let addr = format!("127.0.0.1:{}", rh.port);
+            match rh.session.build_published(
+                &ap_env,
+                eng.as_ref(),
+                &rh.pack_name,
+                &addr,
+                rh.password.is_some(),
+                true,
+                true,
+            ) {
+                Ok(p) => match rh.peer_server.state.update(p) {
+                    Ok(()) => {
+                        self.host_pack = Some(rh.peer_server.state.current_pack());
+                        self.set_ok("Refreshed synced files.");
+                    }
+                    Err(e) => self.set_err(e.message),
+                },
+                Err(e) => self.set_err(e.message),
+            }
+        }
+    }
+
+    /// Queue one batch so selecting a YAML and its dependencies together
+    /// lets the host review dependencies before seeing the staged YAML.
+    fn send_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let result = (|| -> Result<_> {
+            let code = RoomCode::parse(self.room_code_input.trim())?;
+            let ap = self.resolved_ap_env()?;
+            let mut jobs = BTreeMap::new();
+            let mut yaml = None;
+            for path in paths {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+                    if yaml.is_some() {
+                        return Err(Error::new(
+                            "multiple_yamls",
+                            "Choose one player YAML at a time.",
+                        ));
+                    }
+                    let (player, game) =
+                        host::parse_yaml_summary(&std::fs::read_to_string(&path)?, &name);
+                    if self.include_world {
+                        if let Some(world) = ap_env::find_apworld_for_game(&ap.custom_worlds, &game)
+                        {
+                            jobs.insert(
+                                world
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                world,
+                            );
+                        }
+                    }
+                    yaml = Some((path, player));
+                } else if lower.ends_with(".apworld") {
+                    jobs.insert(name, path);
+                } else {
+                    jobs.insert(uploads::data_path(&ap.root, &path)?, path);
+                }
+            }
+            Ok((code, yaml, jobs))
+        })();
+        let (code, yaml, jobs) = match result {
+            Ok(batch) => batch,
+            Err(e) => {
+                self.set_err(e.message);
                 return;
             }
         };
-        if !path.is_file() {
-            self.set_err(format!("File not found: {}", path.display()));
-            return;
+        if let Some((_, player)) = &yaml {
+            self.slot_str.clone_from(player);
+            self.save_settings();
         }
-        // Auto-fill Slot name from the dropped/selected .yaml file.
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let fname = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let (player_name, _) = host::parse_yaml_summary(&text, &fname);
-            if !player_name.is_empty() {
-                self.slot_str = player_name;
-                self.save_settings();
-            }
-        }
-        self.watch_stop.store(true, Ordering::Relaxed);
-        CANCELLED.store(true, Ordering::Relaxed);
-        self.watching = false;
-        self.busy = Some("Sending YAML...".into());
+        self.busy = Some("Sending files...".into());
         self.error = None;
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            match peer::upload_yaml(&code, None, &path, None) {
-                Ok(name) => {
-                    let _ = tx.send(UiMsg::YamlUploaded(name));
+            let result = (|| -> Result<UiMsg> {
+                for (name, file) in &jobs {
+                    peer::upload_file(&code, None, file, name)?;
+                    let _ = tx.send(UiMsg::Log(format!("Sent {name} for host review.")));
                 }
-                Err(e) => {
-                    let _ = tx.send(UiMsg::Error(e.message));
+                if let Some((path, _)) = yaml {
+                    let saved = peer::upload_yaml(&code, None, &path, None)?;
+                    Ok(UiMsg::YamlUploaded(saved))
+                } else {
+                    let _ = tx.send(UiMsg::Done);
+                    Ok(UiMsg::Status(format!(
+                        "Sent {} file(s) for host review.",
+                        jobs.len()
+                    )))
                 }
-            }
+            })();
+            let _ = tx.send(result.unwrap_or_else(|e| UiMsg::Error(e.message)));
             repaint.request_repaint();
         });
     }
@@ -985,18 +1132,17 @@ impl App {
                 let mut logs_out = None;
                 if let Some((shared, sup_arc, pname, port, pw)) = host_ctx {
                     let addr = format!("127.0.0.1:{port}");
-                    if let Ok(pub_new) = session.build_published(
-                        &ap_env,
-                        Some(&engine),
-                        &pname,
-                        &addr,
-                        pw.is_some(),
-                        true,
-                        true,
-                    ) {
-                        pack_out = Some(Box::new(pub_new.pack.clone()));
-                        let _ = shared.update(pub_new);
-                    }
+                    let published = session
+                        .build_published(
+                            &ap_env,
+                            Some(&engine),
+                            &pname,
+                            &addr,
+                            pw.is_some(),
+                            true,
+                            true,
+                        )
+                        .and_then(|p| shared.update(p));
                     if let Ok(cmd) = ap_env.require_server_cmd() {
                         let mut sup = ServerSupervisor::new(
                             ServerConfig {
@@ -1015,6 +1161,13 @@ impl App {
                             }
                         }
                     }
+                    published.map_err(|e| {
+                        Error::new(
+                            "publish_failed",
+                            format!("Generated the world but could not refresh player files. {e}"),
+                        )
+                    })?;
+                    pack_out = Some(Box::new(shared.current_pack()));
                 }
                 Ok((
                     format!("Generated world ({} players).", gen.players.len()),
@@ -1082,7 +1235,7 @@ impl App {
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             type SwapOut = Result<(Box<CogSwapReport>, Option<Box<Pack>>, Option<LogHandle>)>;
-            let res: SwapOut = {
+            let res: SwapOut = (|| {
                 if !dry_run {
                     if let Some((_, sup_arc, ..)) = &host_ctx {
                         if let Ok(mut guard) = sup_arc.lock() {
@@ -1100,18 +1253,17 @@ impl App {
                         if !dry_run {
                             if let Some((shared, sup_arc, pname, port, pw)) = host_ctx {
                                 let addr = format!("127.0.0.1:{port}");
-                                if let Ok(pub_new) = session.build_published(
-                                    &ap_env,
-                                    Some(&engine),
-                                    &pname,
-                                    &addr,
-                                    pw.is_some(),
-                                    true,
-                                    true,
-                                ) {
-                                    pack_out = Some(Box::new(pub_new.pack.clone()));
-                                    let _ = shared.update(pub_new);
-                                }
+                                let published = session
+                                    .build_published(
+                                        &ap_env,
+                                        Some(&engine),
+                                        &pname,
+                                        &addr,
+                                        pw.is_some(),
+                                        true,
+                                        true,
+                                    )
+                                    .and_then(|p| shared.update(p));
                                 if let Ok(mut guard) = sup_arc.lock() {
                                     if let Some(sup) = guard.as_mut() {
                                         let _ = sup.restart_with(&session.multidata_path());
@@ -1132,6 +1284,8 @@ impl App {
                                         }
                                     }
                                 }
+                                published.map_err(|e|Error::new("publish_failed",format!("Applied the swap but could not refresh player files. {e}")))?;
+                                pack_out = Some(Box::new(shared.current_pack()));
                             }
                         }
                         Ok((Box::new(report), pack_out, logs_out))
@@ -1149,7 +1303,7 @@ impl App {
                         Err(e)
                     }
                 }
-            };
+            })();
 
             match res {
                 Ok((report, pack, restarted_logs)) => {
@@ -1178,25 +1332,9 @@ impl App {
         if dropped.is_empty() {
             return;
         }
-        let yamls: Vec<PathBuf> = dropped
-            .into_iter()
-            .filter(|p| {
-                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
-                })
-            })
-            .collect();
-        if yamls.is_empty() {
-            self.set_err("Only .yaml files can be dropped here.");
-            return;
-        }
         match self.mode {
-            Mode::Play => {
-                if let Some(first) = yamls.into_iter().next() {
-                    self.upload_yaml_file(ctx, first);
-                }
-            }
-            Mode::Host => self.add_host_yamls(yamls),
+            Mode::Play => self.send_files(ctx, dropped),
+            Mode::Host => self.add_host_yamls(dropped),
         }
     }
 }
@@ -1275,10 +1413,14 @@ impl eframe::App for App {
 
             ui.separator();
 
-            match self.mode {
-                Mode::Play => self.ui_play(ctx, ui),
-                Mode::Host => self.ui_host(ctx, ui),
-            }
+            egui::ScrollArea::vertical()
+                .id_salt(if self.mode == Mode::Play { "play_panel" } else { "host_panel" })
+                .max_height((ui.available_height() - 110.0).max(160.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| match self.mode {
+                    Mode::Play => self.ui_play(ctx, ui),
+                    Mode::Host => self.ui_host(ctx, ui),
+                });
 
             if let Some(text) = &self.busy {
                 ui.horizontal(|ui| {
@@ -1298,7 +1440,7 @@ impl eframe::App for App {
                 Mode::Play => self.status.as_str(),
                 Mode::Host => {
                     if self.running_host.is_some() {
-                        "Hosting live — friends can sync and send .yaml files."
+                        "Hosting live. Friends can sync and send player files."
                     } else if self.status == "Not synced." {
                         "Not hosting yet."
                     } else {
@@ -1413,11 +1555,11 @@ impl App {
             let has_code = RoomCode::parse(self.room_code_input.trim()).is_ok();
             let can_send_yaml = has_code && (idle || self.busy.as_deref() == Some("Syncing..."));
             if ui
-                .add_enabled(can_send_yaml, egui::Button::new("Send .yaml..."))
-                .on_hover_text("Pick a .yaml file (or drag & drop one anywhere onto this window).")
+                .add_enabled(can_send_yaml, egui::Button::new("Send files..."))
+                .on_hover_text("Send your YAML, custom world and game data together.")
                 .clicked()
             {
-                self.pick_yaml_async(ctx, PickKind::ClientYaml, "Choose Your Player YAML");
+                self.pick_files_async(ctx, PickKind::ClientFiles, "Choose player files");
             }
 
             if has_code && !self.watching && idle && ui.button("Reconnect").clicked() {
@@ -1436,12 +1578,17 @@ impl App {
             }
 
             if self.watching {
-                ui.weak("auto-sync on (drop .yaml to send)");
+                ui.weak("auto-sync on");
             } else if has_code {
                 ui.weak("drop .yaml anywhere to send & sync");
             }
         });
 
+        ui.checkbox(
+            &mut self.include_world,
+            "Include matching custom .apworld with my YAML",
+        )
+        .on_hover_text("The host must approve it before it is installed and shared with the room.");
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Advanced")
             .id_salt("play_advanced")
@@ -1465,9 +1612,13 @@ impl App {
                                     .speed(0.5)
                                     .suffix(" MB/s"),
                             );
-                            if ui.button("Save").clicked() {
+                            if ui.add_enabled(idle, egui::Button::new("Save")).clicked() {
                                 self.save_settings();
-                                self.set_ok("Saved settings.");
+                                if RoomCode::parse(self.room_code_input.trim()).is_ok() {
+                                    self.sync_and_play(ctx);
+                                } else {
+                                    self.set_ok("Saved settings.");
+                                }
                             }
                         });
                         ui.end_row();
@@ -1495,7 +1646,6 @@ impl App {
                 Some(t) => format!("localhost:{}", t.local_addr.port()),
                 None => pack.room.server_address.clone(),
             };
-            let synced_patch = self.synced_patch_for_slot();
             ui.horizontal(|ui| {
                 ui.label("Server:");
                 ui.monospace(&addr);
@@ -1510,40 +1660,7 @@ impl App {
                 if ui.button(copy_lbl).clicked() {
                     self.copy_text(ctx, "addr", &addr);
                 }
-                let launch_resp = ui.button("Launch Archipelago");
-                let launch_resp = if let Some(p) = &synced_patch {
-                    let fname = p.file_name().unwrap_or_default().to_string_lossy();
-                    launch_resp.on_hover_text(format!("Opens {fname} directly in Archipelago."))
-                } else {
-                    launch_resp
-                };
-                if launch_resp.clicked() {
-                    match self
-                        .resolved_ap_env()
-                        .and_then(|e| e.launch_launcher(synced_patch.as_deref()))
-                    {
-                        Ok(()) => {
-                            if let Some(p) = &synced_patch {
-                                let fname = p.file_name().unwrap_or_default().to_string_lossy();
-                                self.set_ok(format!("Launched Archipelago with {fname}."));
-                            } else {
-                                self.set_ok("Launched Archipelago.");
-                            }
-                        }
-                        Err(e) => self.set_err(e.message),
-                    }
-                }
-                if ui.button("Patches").clicked() {
-                    if let Ok(e) = self.resolved_ap_env() {
-                        let _ = ap_env::open_folder(&e.patches);
-                    }
-                }
             });
-            if let Some(p) = &synced_patch {
-                let fname = p.file_name().unwrap_or_default().to_string_lossy();
-                ui.weak(format!("Patch ready: {fname} (opens on Launch)"));
-            }
-
             if !pack.room.active_players.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(format!("Players (epoch {}):", pack.room.epoch));
@@ -1553,16 +1670,44 @@ impl App {
                             "{} ({} {}/{})",
                             p.name, p.game, p.checks_done, p.checks_total
                         );
-                        if ui.selectable_label(selected, lbl).clicked() {
-                            self.slot_str = p.name.clone();
+                        if ui
+                            .add_enabled(idle, egui::Button::selectable(selected, lbl))
+                            .clicked()
+                        {
+                            self.slot_str.clone_from(&p.name);
                             self.save_settings();
-                            if self.watching && idle {
+                            if RoomCode::parse(self.room_code_input.trim()).is_ok() {
                                 self.sync_and_play(ctx);
                             }
                         }
                     }
                 });
             }
+            if pack.room.active_players.is_empty() {
+                let names = pack
+                    .files
+                    .iter()
+                    .filter_map(|e| e.slot_name.as_deref())
+                    .collect::<std::collections::BTreeSet<_>>();
+                ui.horizontal_wrapped(|ui| {
+                    for name in names {
+                        if ui
+                            .add_enabled(
+                                idle,
+                                egui::Button::selectable(self.slot_str == name, name),
+                            )
+                            .clicked()
+                        {
+                            self.slot_str = name.to_owned();
+                            self.save_settings();
+                            if RoomCode::parse(self.room_code_input.trim()).is_ok() {
+                                self.sync_and_play(ctx);
+                            }
+                        }
+                    }
+                });
+            }
+            self.ui_slot(ctx, ui, &pack, None);
         }
     }
 
@@ -1692,6 +1837,50 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        if !self.pending_files.is_empty() {
+            ui.strong("Files awaiting review");
+            ui.label(
+                "Only install files you trust. Worlds run Python and are shared with all players.",
+            );
+            let mut choice = None;
+            egui::ScrollArea::vertical()
+                .id_salt("inbox")
+                .max_height(100.0)
+                .show(ui, |ui| {
+                    for name in &self.pending_files {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(idle, egui::Button::new("Install")).clicked() {
+                                choice = Some((name.clone(), true));
+                            }
+                            if ui.add_enabled(idle, egui::Button::new("Reject")).clicked() {
+                                choice = Some((name.clone(), false));
+                            }
+                            ui.monospace(name);
+                        });
+                    }
+                });
+            if ui.button("Inspect files").clicked() {
+                let _ = ap_env::open_folder(
+                    &PathBuf::from(self.session_dir_str.trim()).join(".acs-inbox"),
+                );
+            }
+            if let Some((name, accept)) = choice {
+                let res = self.resolved_ap_env().and_then(|ap| {
+                    let session = HostSession::open(&PathBuf::from(self.session_dir_str.trim()))?;
+                    uploads::review(&session.players_dir(), &ap.root, &name, accept)
+                });
+                match res {
+                    Ok(()) if accept => {
+                        self.set_ok(format!("Installed {name}."));
+                        self.resync_files();
+                    }
+                    Ok(()) => self.set_ok(format!("Discarded {name}.")),
+                    Err(e) => self.set_err(e.message),
+                }
+                self.refresh_host_roster();
+            }
+        }
+
         let staged_map: BTreeMap<String, StagedYaml> = self
             .staged_yamls
             .iter()
@@ -1801,89 +1990,48 @@ impl App {
                     .add_enabled(idle, egui::Button::new("Resync files"))
                     .clicked()
             {
-                if let (Ok(ap_env), Some(rh)) = (self.resolved_ap_env(), self.running_host.as_ref())
-                {
-                    let eng = self.resolved_engine(&ap_env).ok();
-                    let addr = format!("127.0.0.1:{}", rh.port);
-                    match rh.session.build_published(
-                        &ap_env,
-                        eng.as_ref(),
-                        &rh.pack_name,
-                        &addr,
-                        rh.password.is_some(),
-                        true,
-                        true,
-                    ) {
-                        Ok(p) => {
-                            let _ = rh.peer_server.state.update(p);
-                            self.set_ok("Refreshed synced files.");
-                        }
-                        Err(e) => self.set_err(e.message),
-                    }
-                }
+                self.resync_files();
             }
         });
 
-        if let Some(rh) = self.running_host.as_ref() {
-            let has_world = rh.session.multidata_path().is_file();
-            if has_world {
-                let host_addr = format!("localhost:{}", rh.port);
-                let patches_dir = rh.session.patches_dir();
-                let single_patch: Option<PathBuf> = std::fs::read_dir(&patches_dir)
-                    .ok()
-                    .map(|rd| {
-                        rd.filter_map(|e| e.ok().map(|e| e.path()))
-                            .filter(|p| p.is_file())
-                            .collect::<Vec<_>>()
-                    })
-                    .and_then(|mut v| if v.len() == 1 { v.pop() } else { None });
-                let mut copy_host_addr = false;
-                let mut launch_host = false;
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("Server:");
-                    ui.monospace(&host_addr);
-                    let copy_lbl = if self.copied("host_addr") {
+        if let Some(rh) = self
+            .running_host
+            .as_ref()
+            .filter(|r| r.session.multidata_path().is_file())
+        {
+            let session = rh.session.clone();
+            let addr = format!("localhost:{}", rh.port);
+            ui.horizontal(|ui| {
+                ui.label("Server");
+                ui.monospace(&addr);
+                if ui
+                    .button(if self.copied("host_addr") {
                         "Copied"
                     } else {
                         "Copy"
-                    };
-                    if ui.button(copy_lbl).clicked() {
-                        copy_host_addr = true;
-                    }
-                    let launch_resp = ui.button("Launch Archipelago");
-                    let launch_resp = if let Some(p) = &single_patch {
-                        let fname = p.file_name().unwrap_or_default().to_string_lossy();
-                        launch_resp.on_hover_text(format!("Opens {fname} directly in Archipelago."))
-                    } else {
-                        launch_resp
-                    };
-                    if launch_resp.clicked() {
-                        launch_host = true;
-                    }
-                    if ui.button("Patches").clicked() {
-                        let _ = ap_env::open_folder(&patches_dir);
+                    })
+                    .clicked()
+                {
+                    self.copy_text(ctx, "host_addr", &addr);
+                }
+            });
+            if let Some(pack) = self.host_pack.clone() {
+                let players = &pack.room.active_players;
+                if players.len() == 1 {
+                    self.host_slot.clone_from(&players[0].name);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Play as");
+                    for p in players {
+                        if ui
+                            .selectable_label(p.name == self.host_slot, &p.name)
+                            .clicked()
+                        {
+                            self.host_slot.clone_from(&p.name);
+                        }
                     }
                 });
-                if copy_host_addr {
-                    self.copy_text(ctx, "host_addr", &host_addr);
-                }
-                if launch_host {
-                    match self
-                        .resolved_ap_env()
-                        .and_then(|e| e.launch_launcher(single_patch.as_deref()))
-                    {
-                        Ok(()) => {
-                            if let Some(p) = &single_patch {
-                                let fname = p.file_name().unwrap_or_default().to_string_lossy();
-                                self.set_ok(format!("Launched Archipelago with {fname}."));
-                            } else {
-                                self.set_ok("Launched Archipelago.");
-                            }
-                        }
-                        Err(e) => self.set_err(e.message),
-                    }
-                }
+                self.ui_slot(ctx, ui, &pack, Some(&session));
             }
         }
 
@@ -1950,6 +2098,23 @@ mod tests {
         assert!(super::prefers_x11(true, true));
         assert!(super::prefers_x11(true, false));
         assert!(!super::prefers_x11(false, true));
+    }
+
+    #[test]
+    fn extra_files_must_be_data_inside_archipelago_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ap = tmp.path().join("Archipelago");
+        let jsons = ap.join("sm64hack_jsons/custom_jsons");
+        std::fs::create_dir_all(&jsons).unwrap();
+        std::fs::write(jsons.join("starRevenge4.9.json"), "{}").unwrap();
+        std::fs::write(ap.join("evil.py"), "").unwrap();
+        std::fs::write(tmp.path().join("outside.json"), "{}").unwrap();
+        assert_eq!(
+            super::uploads::data_path(&ap, &jsons.join("starRevenge4.9.json")).unwrap(),
+            "sm64hack_jsons/custom_jsons/starRevenge4.9.json"
+        );
+        assert!(super::uploads::data_path(&ap, &ap.join("evil.py")).is_err());
+        assert!(super::uploads::data_path(&ap, &tmp.path().join("outside.json")).is_err());
     }
 
     #[test]

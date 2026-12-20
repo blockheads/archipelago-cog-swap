@@ -131,6 +131,45 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
     assert_eq!(pushed["uploaded"], "alice.yaml");
     assert!(session.players_dir().join("alice.yaml").is_file());
 
+    // 3b. A player can explicitly include the corresponding custom world.
+    let package = client_ap.join("custom_worlds/local.apworld");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&package).unwrap());
+    zip.start_file(
+        "local/__init__.py",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    std::io::Write::write_all(&mut zip, b"game = 'Hollow Knight'").unwrap();
+    zip.finish().unwrap();
+    let sent = run_cli(&[
+        "push-yaml",
+        alice_yaml.to_str().unwrap(),
+        "--with-world",
+        "--peer-address",
+        &direct_addr,
+    ]);
+    assert_eq!(sent["world"], package.to_str().unwrap());
+    assert!(session.dir.join(".acs-inbox/local.apworld").is_file());
+    assert!(!host_ap.join("custom_worlds/local.apworld").exists());
+
+    // 3c. Upload a dependency from outside AP with an explicit game data path.
+    let json = tmp.path().join("course.json");
+    fs::write(&json, b"{}").unwrap();
+    let rel = "sm64hack_jsons/custom_jsons/course.json";
+    let uploaded = run_cli(&[
+        "push-file",
+        json.to_str().unwrap(),
+        "--path",
+        rel,
+        "--peer-address",
+        &direct_addr,
+    ]);
+    assert_eq!(uploaded["pending"], true);
+    assert!(session.dir.join(".acs-inbox").join(rel).is_file());
+    assert!(!host_ap.join(rel).exists());
+    archipelago_cog_swap::uploads::review(&session.players_dir(), &host_ap, rel, true).unwrap();
+    assert!(host_ap.join(rel).is_file());
+
     // 4. Simulate host /cog-swap epoch bump: my_game.apworld updates, new_world.apworld added,
     //    Alice's patch updates, and host republishes live over iroh!
     fs::write(

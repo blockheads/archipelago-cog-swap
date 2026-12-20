@@ -64,6 +64,60 @@ pub struct Pack {
     pub files: Vec<Entry>,
 }
 
+/// Keep in sync with the engine's player_file_candidate. A patch entry is
+/// always data for one slot, never an arbitrary file from the generator.
+pub fn player_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if lower.split('/').any(|part| part.starts_with('.'))
+        || lower.split(['/', '_', '.', ' ', '-']).any(|s| {
+            matches!(
+                s,
+                "spoiler" | "spoilers" | "log" | "logs" | "multidata" | "datapackage"
+            )
+        })
+    {
+        return false;
+    }
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if matches!(
+        stem,
+        "host" | "application" | "archipelago" | "session_meta" | "requirements"
+    ) {
+        return false;
+    }
+    match ext {
+        "zip" | "txt" | "json" | "yaml" | "yml" | "xml" | "csv" | "dat" => true,
+        "apworld" | "apsave" | "apk" | "app" | "apks" | "apng" | "appx" | "aplib"
+        | "application" | "appinstaller" | "applescript" | "appimage" | "appxbundle" => false,
+        _ => {
+            ext.starts_with("ap")
+                && ext.len() > 2
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+    }
+}
+
+/// Compatibility for pre-manifest hosts, including AP-<seed>-P<n>-<name> ZIPs.
+pub fn filename_slot(path: &str) -> Option<u32> {
+    let name = path.rsplit('/').next()?;
+    let suffix = if let Some(ap) = name.strip_prefix("AP_") {
+        ap.split_once("_P")?.1
+    } else if let Some(ap) = name.strip_prefix("AP-") {
+        ap.split_once("-P")?.1
+    } else {
+        name.strip_prefix('P')?
+    };
+    suffix
+        .split(['_', '-', '.'])
+        .next()?
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
 pub fn encode(pack: &Pack) -> Result<Vec<u8>> {
     use std::io::Write;
     let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
@@ -127,9 +181,9 @@ impl Pack {
                     }
                 }
                 FileKind::Patch => {
-                    if !folded.starts_with("acs_patches/") {
+                    if !e.path.strip_prefix("acs_patches/").is_some_and(player_file) {
                         return bad(format!(
-                            "Patch entry must live under acs_patches/: {}",
+                            "Invalid player file under acs_patches/: {}",
                             e.path
                         ));
                     }

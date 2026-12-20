@@ -107,6 +107,9 @@ impl Target {
     /// Deploys `entries` from `store` into `<ap_root>` cleanly.
     /// If a pack is already loaded, updates in-place (preserving original user backups!).
     pub fn apply(&self, pack: &Pack, entries: &[&Entry], store: &Store) -> Result<DeployReport> {
+        for entry in entries {
+            files::checked_join(&self.ap_root, &entry.path)?;
+        }
         let _lock = self.lock()?;
         if self.state() == DeployState::Interrupted {
             self.rollback_unlocked()?;

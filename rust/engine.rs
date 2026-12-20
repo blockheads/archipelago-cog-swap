@@ -13,6 +13,8 @@ pub struct InspectResult {
     pub seed_name: Option<String>,
     pub player_count: usize,
     pub active_players: Vec<PlayerSummary>,
+    #[serde(default)]
+    pub patch_owners: Option<std::collections::BTreeMap<String, u32>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -117,6 +119,7 @@ impl EngineRunner {
             "__init__.py",
             "__main__.py",
             "ap_loader.py",
+            "artifacts.py",
             "generation.py",
             "rebalance.py",
             "state.py",

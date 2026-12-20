@@ -26,19 +26,56 @@ pub struct SyncSummary {
     pub deploy: DeployReport,
 }
 
-/// Filters pack entries relevant to this client:
-/// - Always includes all `ApWorld` and `Template` entries.
-/// - Includes `Patch` entries matching `slot_name` (or all patches if `slot_name` is unset).
+/// Before a slot is selected only shared worlds and templates are deployed.
+/// A legacy host may have published sanitized names or unlabelled ZIPs.
 pub fn select_entries<'a>(pack: &'a Pack, slot_name: Option<&str>) -> Vec<&'a Entry> {
-    let wanted_slot = slot_name.map(fold);
+    let wanted = slot_name.map(str::trim).filter(|s| !s.is_empty()).map(fold);
+    let roster = &pack.room.active_players;
+    let canonical = wanted.as_ref().and_then(|w| {
+        let mut matches = roster.iter().filter(|p| fold(&p.name) == *w);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            // A case-sensitive room may have both Alice and ALICE.
+            roster
+                .iter()
+                .find(|p| Some(p.name.as_str()) == slot_name.map(str::trim))
+        } else {
+            Some(first)
+        }
+    });
+    // With no roster or manifest, allow an unambiguous escaped AP name.
+    let escaped = wanted
+        .as_ref()
+        .filter(|wanted| {
+            roster.is_empty()
+                && !pack
+                    .files
+                    .iter()
+                    .any(|e| e.slot_name.as_deref().is_some_and(|s| fold(s) == **wanted))
+        })
+        .map(|s| s.replace(' ', "_"));
     pack.files
         .iter()
-        .filter(|e| match e.kind {
-            FileKind::ApWorld | FileKind::Template => true,
-            FileKind::Patch => match (&wanted_slot, &e.slot_name) {
-                (Some(w), Some(s)) => fold(s) == *w,
-                _ => true,
-            },
+        .filter(|e| {
+            if e.kind != FileKind::Patch {
+                return true;
+            }
+            let Some(wanted) = &wanted else {
+                return false;
+            };
+            if !roster.is_empty() {
+                let Some(player) = canonical else {
+                    return false;
+                };
+                if let Some(id) = crate::pack::filename_slot(&e.path) {
+                    return player.slot == id;
+                }
+                return e.slot_name.as_deref() == Some(player.name.as_str());
+            }
+            e.slot_name.as_deref().is_some_and(|name| {
+                let label = fold(name);
+                label == *wanted || escaped.as_ref() == Some(&label)
+            })
         })
         .collect()
 }

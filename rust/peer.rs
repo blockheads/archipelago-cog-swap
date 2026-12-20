@@ -5,8 +5,15 @@
 //! - `file <hash> <offset>` -> `1` + raw bytes from offset, or `0`
 //! - `zfile <hash> <offset>` -> `1` + u64_le(compressed_size) + zstd bytes, or `2` (use `file`), or `0`
 //! - `upload_yaml <token> <size> <filename>\n<yaml bytes>` -> `1` + JSON `{"saved": "..."}` or `0` + error message
+//! - upload_world and upload_extra stage token-authenticated dependencies for review.
 //! - `tunnel <token>\n` -> `1` + raw bidirectional TCP tunnel to host's local Archipelago MultiServer, or `0`
-use crate::{files, pack::Pack, store::Store, Error, Result};
+use crate::{
+    files,
+    pack::Pack,
+    store::Store,
+    uploads::{self, Kind},
+    Error, Result,
+};
 use iroh::{
     endpoint::{presets, BindOpts, Connection, RelayMode},
     protocol::{AcceptError, ProtocolHandler, Router},
@@ -27,7 +34,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const ALPN: &[u8] = b"acs/1";
 const STREAMS: usize = 8;
-const MAX_YAML_BYTES: u64 = 512 * 1024;
 
 /// Parsed shareable room code (`<iroh_endpoint_id>` or `<iroh_endpoint_id>:<token>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,7 +143,7 @@ impl Published {
 
 pub type YamlCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
-/// Auto-accept YAML inbox on the host.
+/// Host upload inbox. Only YAMLs go straight to Players/.
 pub struct YamlInbox {
     pub players_dir: PathBuf,
     pub token: Option<String>,
@@ -239,14 +245,8 @@ impl Handler {
             return self.handle_tunnel(send, recv, rest, token).await;
         }
 
-        if let Some(after_cmd) = request.strip_prefix("upload_yaml ") {
-            let mut parts = after_cmd.splitn(3, ' ');
-            let token = parts.next().unwrap_or("");
-            let size = parts.next().and_then(|s| s.parse::<u64>().ok());
-            let filename = parts.next().unwrap_or("").trim();
-            return self
-                .handle_upload_yaml(send, recv, rest, token, filename, size)
-                .await;
+        if matches!(cmd, Some("upload_yaml" | "upload_world" | "upload_extra")) {
+            return self.handle_upload(send, recv, rest, &request).await;
         }
 
         match (
@@ -319,100 +319,60 @@ impl Handler {
         Ok(())
     }
 
-    async fn handle_upload_yaml(
+    async fn handle_upload(
         &self,
         mut send: iroh::endpoint::SendStream,
         mut recv: iroh::endpoint::RecvStream,
         mut body: Vec<u8>,
-        token: &str,
-        filename: &str,
-        size: Option<u64>,
+        request: &str,
     ) -> Result<()> {
-        let reject = |mut send: iroh::endpoint::SendStream, msg: String| async move {
-            let _ = send.write_all(b"0").await;
-            let _ = send.write_all(msg.as_bytes()).await;
-            let _ = send.finish();
-            Ok(())
-        };
-
-        let Some(inbox) = &self.0.inbox else {
-            return reject(send, "This host is not accepting YAML uploads.".into()).await;
-        };
-        if let Some(expected) = &inbox.token {
-            if token != expected {
-                return reject(send, "Invalid room token.".into()).await;
+        let result = async {
+            let mut parts = request.splitn(4, ' ');
+            let cmd = parts.next().unwrap_or_default();
+            let token = parts.next().unwrap_or_default();
+            let size = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let rel = parts.next().unwrap_or_default();
+            let inbox = self.0.inbox.as_ref().ok_or_else(|| Error::new(
+                "upload_disabled", "This host is not accepting uploads."
+            ))?;
+            if inbox.token.as_deref().is_some_and(|expected| token != expected) {
+                return Err(Error::new("bad_token", "Invalid room token."));
             }
-        }
-        if files::safe_filename(filename).is_err() {
-            return reject(send, format!("Invalid YAML filename: {filename}")).await;
-        }
-        let lower = files::fold(filename);
-        if !(lower.ends_with(".yaml") || lower.ends_with(".yml")) {
-            return reject(send, "Only .yaml / .yml files are accepted.".into()).await;
-        }
-        let Some(expected_size) = size else {
-            return reject(send, "Missing YAML size.".into()).await;
-        };
-        if expected_size == 0 || expected_size > MAX_YAML_BYTES {
-            return reject(
-                send,
-                format!(
-                    "YAML size must be between 1 byte and {} KB.",
-                    MAX_YAML_BYTES / 1024
-                ),
-            )
-            .await;
-        }
-
-        let mut buf = [0u8; 16 << 10];
-        while (body.len() as u64) < expected_size {
-            match recv.read(&mut buf).await.map_err(failure)? {
-                Some(n) => {
-                    body.extend_from_slice(&buf[..n]);
-                    if (body.len() as u64) > expected_size {
-                        return reject(send, "Uploaded YAML exceeded declared size.".into()).await;
-                    }
+            let kind = uploads::classify(rel)?;
+            if kind.command() != cmd || (kind != Kind::Yaml && inbox.token.is_none()) {
+                return Err(Error::new("invalid_upload", "Invalid upload type or missing room token."));
+            }
+            if size == 0 || size > kind.limit() {
+                return Err(Error::new("invalid_size", "Invalid upload size."));
+            }
+            let mut buf = [0u8; 64 << 10];
+            while (body.len() as u64) < size {
+                match recv.read(&mut buf).await.map_err(failure)? {
+                    Some(n) => body.extend_from_slice(&buf[..n]),
+                    None => break,
                 }
-                None => break,
             }
-        }
-        if body.len() as u64 != expected_size {
-            return reject(send, "Incomplete YAML upload.".into()).await;
-        }
-        // Basic UTF-8 + YAML structure sanity check before writing.
-        let text = match std::str::from_utf8(&body) {
-            Ok(s) => s,
-            Err(_) => return reject(send, "YAML file must be valid UTF-8 text.".into()).await,
+            if body.len() as u64 != size {
+                return Err(Error::new("invalid_size", "Incomplete or oversized upload."));
+            }
+            let players = inbox.players_dir.clone();
+            let filename = rel.to_owned();
+            let (dest, kept) = tokio::task::spawn_blocking(move || uploads::receive(&players, &filename, &body))
+                .await.map_err(failure)??;
+            if !kept {
+                crate::say("file_received", &format!("Received {rel} ({})", crate::size(size)),
+                    serde_json::json!({"file":rel, "size":size, "path":dest}));
+                if let Some(cb) = &inbox.on_received {
+                    cb(rel, &dest);
+                }
+            }
+            Ok(serde_json::json!({"saved":rel, "bytes":size, "kept_existing":kept, "pending":kind != Kind::Yaml}))
+        }.await;
+        let reply = match result {
+            Ok(json) => format!("1{json}"),
+            Err(e) => format!("0{}", e.message),
         };
-        if !text.contains(':') {
-            return reject(
-                send,
-                "File does not look like a valid Archipelago YAML.".into(),
-            )
-            .await;
-        }
-
-        let dest = inbox.players_dir.join(filename);
-        files::write_atomic(&dest, &body)?;
-        crate::say(
-            "yaml_received",
-            &format!(
-                "Auto-accepted YAML {} ({}) -> {}",
-                filename,
-                crate::size(expected_size),
-                dest.display()
-            ),
-            serde_json::json!({"file": filename, "size": expected_size, "path": dest}),
-        );
-        if let Some(cb) = &inbox.on_received {
-            cb(filename, &dest);
-        }
-
-        let resp = serde_json::json!({"saved": filename, "bytes": expected_size});
-        send.write_all(b"1").await.map_err(failure)?;
-        send.write_all(&serde_json::to_vec(&resp)?)
-            .await
-            .map_err(failure)?;
+        send.write_all(reply.as_bytes()).await.map_err(failure)?;
         send.finish().map_err(failure)?;
         Ok(())
     }
@@ -868,13 +828,19 @@ pub fn upload_yaml(
     yaml_path: &Path,
     remote_name: Option<&str>,
 ) -> Result<String> {
+    if !yaml_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+    {
+        return Err(Error::new("invalid_yaml", "Choose a .yaml or .yml file."));
+    }
     let bytes = std::fs::read(yaml_path)?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_YAML_BYTES {
+    if bytes.is_empty() || bytes.len() as u64 > Kind::Yaml.limit() {
         return Err(Error::new(
             "invalid_yaml",
             format!(
                 "YAML file must be non-empty and under {} KB.",
-                MAX_YAML_BYTES / 1024
+                Kind::Yaml.limit() / 1024
             ),
         ));
     }
@@ -887,14 +853,52 @@ pub fn upload_yaml(
         })
         .ok_or_else(|| Error::new("invalid_path", "Could not determine YAML filename."))?;
     files::safe_filename(&filename)?;
-    let tok = code.token.as_deref().unwrap_or("-");
+    send_upload(code, direct, "upload_yaml", &filename, &bytes)?;
+    Ok(filename)
+}
 
+/// Stage an .apworld or game data for host review. Returns true on an identical retry.
+pub fn upload_file(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    path: &Path,
+    rel: &str,
+) -> Result<bool> {
+    let kind = uploads::classify(rel)?;
+    let size = std::fs::metadata(path)?.len();
+    let extension_matches = path
+        .extension()
+        .zip(Path::new(rel).extension())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !extension_matches || kind == Kind::Yaml || size == 0 || size > kind.limit() {
+        return Err(Error::new(
+            "invalid_file",
+            format!("Invalid dependency or file size for {rel}."),
+        ));
+    }
+    let reply = send_upload(code, direct, kind.command(), rel, &std::fs::read(path)?)?;
+    Ok(
+        serde_json::from_slice::<serde_json::Value>(&reply)?["kept_existing"]
+            .as_bool()
+            .unwrap_or(false),
+    )
+}
+
+/// One `<cmd> <token> <size> <filename>\n<bytes>` request; returns the host's JSON reply.
+fn send_upload(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    cmd: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let tok = code.token.as_deref().unwrap_or("-");
     runtime()?.block_on(async {
         let (endpoint, conn) = connect(&code.endpoint_id, direct).await?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(failure)?;
-        let header = format!("upload_yaml {tok} {} {filename}\n", bytes.len());
+        let header = format!("{cmd} {tok} {} {filename}\n", bytes.len());
         send.write_all(header.as_bytes()).await.map_err(failure)?;
-        send.write_all(&bytes).await.map_err(failure)?;
+        send.write_all(bytes).await.map_err(failure)?;
         send.finish().map_err(failure)?;
 
         let reply = recv.read_to_end(64 << 10).await.map_err(failure)?;
@@ -902,13 +906,13 @@ pub fn upload_yaml(
         endpoint.close().await;
 
         if reply.first() == Some(&b'1') {
-            Ok(filename)
+            Ok(reply[1..].to_vec())
         } else {
             let reason = String::from_utf8_lossy(reply.get(1..).unwrap_or_default()).into_owned();
             Err(Error::new(
                 "upload_rejected",
                 if reason.is_empty() {
-                    "Host rejected YAML upload.".into()
+                    format!("Host rejected {filename}.")
                 } else {
                     reason
                 },
@@ -1151,6 +1155,7 @@ mod tests {
             files: file_map.clone(),
             cache_dir: cache_dir.clone(),
         };
+        let host_ap = tmp.path().join("HostArchipelago");
         let state = SharedState::new(
             published,
             Some(YamlInbox {
@@ -1216,6 +1221,52 @@ mod tests {
             token: Some("wrongtoken".into()),
         };
         assert!(upload_yaml(&bad_code, Some(direct), &client_yaml, None).is_err());
+
+        // 4b. Only the host can activate a received package.
+        let world = tmp.path().join("sm64hacks.apworld");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&world).unwrap());
+        z.start_file(
+            "sm64hacks/__init__.py",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        z.finish().unwrap();
+        let w = "sm64hacks.apworld";
+        assert!(upload_file(&bad_code, Some(direct), &world, w).is_err());
+        assert!(send_upload(&code, Some(direct), "upload_world", w, b"PK\x03\x04 junk").is_err());
+        assert!(!upload_file(&code, Some(direct), &world, w).unwrap());
+        assert!(upload_file(&code, Some(direct), &world, w).unwrap());
+        assert!(!host_ap.join("custom_worlds").exists());
+        assert_eq!(uploads::pending(&players_dir).unwrap(), vec![w]);
+        uploads::review(&players_dir, &host_ap, w, true).unwrap();
+        assert_eq!(
+            std::fs::read(host_ap.join("custom_worlds").join(w)).unwrap(),
+            std::fs::read(world).unwrap()
+        );
+        let json = tmp.path().join("starRevenge4.9.json");
+        let rel = "sm64hack_jsons/custom_jsons/starRevenge4.9.json";
+        std::fs::write(&json, b"{}").unwrap();
+        assert!(!upload_file(&code, Some(direct), &json, rel).unwrap());
+        assert!(!host_ap.join(rel).exists());
+        uploads::review(&players_dir, &host_ap, rel, true).unwrap();
+        assert_eq!(std::fs::read(host_ap.join(rel)).unwrap(), b"{}");
+        std::fs::write(&json, b"[]").unwrap();
+        upload_file(&code, Some(direct), &json, rel).unwrap();
+        assert!(uploads::review(&players_dir, &host_ap, rel, true).is_err());
+        assert_eq!(std::fs::read(host_ap.join(rel)).unwrap(), b"{}");
+        uploads::review(&players_dir, &host_ap, rel, false).unwrap();
+        assert!(uploads::pending(&players_dir).unwrap().is_empty());
+        for name in [
+            "custom_worlds/evil.py",
+            "../escape.json",
+            "host.yaml",
+            "manifest.json",
+            "mods/game.sfc",
+            "game/save.apsave",
+            "lib/file.json",
+        ] {
+            assert!(send_upload(&code, Some(direct), "upload_extra", name, b"{}").is_err());
+        }
 
         // 5. Bidirectional TCP tunnel over iroh (simulating Archipelago MultiServer!)
         let mock_ap_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

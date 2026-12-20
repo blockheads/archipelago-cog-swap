@@ -49,8 +49,8 @@ def test_generator_reports_fill_failure_without_spoilers(tmp_path, monkeypatch):
 
 def test_swap_stages_world_data_without_copying_player_files(tmp_path, monkeypatch):
     root, stage = tmp_path / "ap", tmp_path / "stage"
-    resources = ["map.json", "packs/index.json", "packs/extra/level.JSON"]
-    excluded = ["Players/config.json", "logs/test.json", "output/seed.json", "packs/data.apsave"]
+    resources = ["map.json", "packs/index.json", "packs/extra/level.JSON", "packs/hints.txt", "packs/area.csv", "packs/mod.xml"]
+    excluded = ["Players/config.json", "logs/test.json", "output/seed.json", "packs/data.apsave", "acs_patches/secret.txt"]
     for name in resources + excluded:
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("original")
@@ -134,7 +134,7 @@ def session(tmp_path, monkeypatch):
         for slot, table in generated["locations"].items()
         for address, reward in table.items()
     ]
-    patches = {patch: b"original", "AP_same-seed_P2_Alice.test": b"new"}
+    patches = {patch: b"original", "AP_same-seed_P2_Alice.aptest": b"new"}
 
     def generate(root, staging, documents, plan, seed):
         assert seed == 555

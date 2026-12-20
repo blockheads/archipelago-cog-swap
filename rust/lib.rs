@@ -9,9 +9,11 @@ pub mod hash;
 pub mod host;
 pub mod pack;
 pub mod peer;
+pub mod play;
 pub mod server;
 pub mod store;
 pub mod sync;
+pub mod uploads;
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};

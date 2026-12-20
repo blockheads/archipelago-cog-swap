@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 
 from .ap_loader import ArchipelagoEnv, make_network_item, make_network_slot
+from .artifacts import extract_player_files, player_files
 from .generation import HELPER_GAME, HELPER_NAME, generate_swap, run_generator
 from .state import (
     backup_session_files,
@@ -662,24 +663,6 @@ def rebalance_abstract_worlds(
 # ---------------------------------------------------------------------------
 
 
-def _extract_patches_from_zip(zip_path: Path, patches_dir: Path) -> list[dict[str, str]]:
-    """Extracts per-slot patch files (anything other than .archipelago/.txt) from AP output zip."""
-    extracted: list[dict[str, str]] = []
-    patches_dir.mkdir(parents=True, exist_ok=True)
-    if not zipfile.is_zipfile(zip_path):
-        return extracted
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.namelist():
-            lower = member.lower()
-            if lower.endswith(("/", ".archipelago", ".txt")):
-                continue
-            fname = Path(member).name
-            dest = patches_dir / fname
-            dest.write_bytes(zf.read(member))
-            extracted.append({"file": fname, "path": str(dest)})
-    return extracted
-
-
 def generate_initial_seed(
     ap_root: Path,
     players_dir: Path,
@@ -698,6 +681,14 @@ def generate_initial_seed(
     with tempfile.TemporaryDirectory(prefix="acs-generate-") as tmp:
         generated = run_generator(ap_root, players_dir, Path(tmp), gen_seed)
         version, multidata = load_multidata(generated)
+        staged = Path(tmp) / "patches"
+        patches = extract_player_files(generated, staged, extract_slot_info(multidata))
+        patches_dir = out_dir / "patches"
+        if patches_dir.exists():
+            shutil.rmtree(patches_dir)
+        shutil.copytree(staged, patches_dir)
+        for patch in patches:
+            patch["path"] = str(patches_dir / patch["file"])
         zip_path = out_dir / generated.name
         shutil.copy2(generated, zip_path)
 
@@ -705,10 +696,6 @@ def generate_initial_seed(
     save_out = out_dir / "current.apsave"
     save_multidata(multidata_out, multidata, version=version)
     save_apsave(save_out, empty_apsave(multidata))
-    patches_dir = out_dir / "patches"
-    if patches_dir.exists():
-        shutil.rmtree(patches_dir)
-    patches = _extract_patches_from_zip(zip_path, patches_dir)
 
     meta = {
         "epoch": 1,
@@ -904,42 +891,48 @@ def _validate_swap(
     return result
 
 
-def _check_patches(existing: Path, staged: Path, players: list[PlayerYamlSpec], remap: dict) -> None:
+def _check_patches(
+    existing: Path, staged: Path, old: dict, generated: dict, remap: dict
+) -> None:
     """Some games bake placements into the patch. Never replace a player's running ROM."""
 
-    def matching(directory: Path, slot: int | None) -> dict[str, Path]:
-        patches = {}
-        for file in directory.glob("*"):
-            parts = file.stem.split("_", 3)
-            owner = None
-            if (
-                len(parts) >= 3
-                and parts[0] == "AP"
-                and parts[2].startswith("P")
-                and parts[2][1:].isdigit()
-            ):
-                owner = int(parts[2][1:])
-            if owner == slot:
-                patches[file.name] = file
-        return patches
+    def by_slot(directory: Path, data: dict) -> dict[int, dict[str, Path]]:
+        grouped: dict[int, dict[str, Path]] = {}
+        for rel, owner in player_files(directory, extract_slot_info(data)).items():
+            grouped.setdefault(owner, {})[rel] = directory / rel
+        return grouped
+
+    def same_stream(left, right) -> bool:
+        while chunk := left.read(1 << 20):
+            if right.read(len(chunk)) != chunk:
+                return False
+        return not right.read(1)
 
     def equal(a: Path, b: Path) -> bool:
         if zipfile.is_zipfile(a) and zipfile.is_zipfile(b):
             # ZIP timestamps are volatile. The payload must be identical.
             with zipfile.ZipFile(a) as left, zipfile.ZipFile(b) as right:
-                return sorted(left.namelist()) == sorted(right.namelist()) and all(
-                    left.read(f) == right.read(f) for f in left.namelist()
-                )
-        return a.read_bytes() == b.read_bytes()
+                names = left.namelist()
+                if len(set(names)) != len(names) or sorted(names) != sorted(right.namelist()):
+                    return False
+                for name in names:
+                    with left.open(name) as first, right.open(name) as second:
+                        if not same_stream(first, second):
+                            return False
+                return True
+        with a.open("rb") as first, b.open("rb") as second:
+            return same_stream(first, second)
 
     if not remap:
         return
-    # Unknown patch names cannot safely be attributed to a departing slot.
-    for prev, slot in [*remap.items(), (None, None)]:
-        before = matching(existing, prev)
-        after = matching(staged, slot)
+    previous = by_slot(existing, old)
+    current = by_slot(staged, generated)
+    slots = extract_slot_info(generated)
+    for prev, slot in remap.items():
+        before = previous.get(prev, {})
+        after = current.get(slot, {})
         if before.keys() != after.keys() or any(not equal(f, after[k]) for k, f in before.items()):
-            name = players[slot - 1].name if slot else "an unidentified player"
+            name = slots[slot][0]
             raise ValueError(f"The patch for {name} changed. Cannot safely reuse the running game.")
         for key, file in before.items():
             shutil.copy2(file, after[key])
@@ -1037,8 +1030,8 @@ def run_cog_swap(
         version, generated = load_multidata(archive)
         result = _validate_swap(old, generated, plan, players, remap)
         patches = staging / "patches"
-        _extract_patches_from_zip(archive, patches)
-        _check_patches(out_dir / "patches", patches, players, remap)
+        extract_player_files(archive, patches, extract_slot_info(generated))
+        _check_patches(out_dir / "patches", patches, old, generated, remap)
         new_save = migrate_apsave(saved, generated, remap, set(remap.values()), [])
         delivered = _deliver_replacements(new_save, generated, plan)
         roster = {

@@ -66,6 +66,56 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(value)?)
 }
 
+/// Do not follow a local link when resolving a peer-controlled path.
+pub fn checked_join(root: &Path, rel: &str) -> Result<PathBuf> {
+    relative(rel)?;
+    let mut path = root.to_owned();
+    for part in rel.split('/') {
+        if path.is_symlink() {
+            return Err(Error::new(
+                "invalid_path",
+                format!("Symlink in path: {rel}"),
+            ));
+        }
+        path.push(part);
+    }
+    if path.is_symlink() {
+        return Err(Error::new(
+            "invalid_path",
+            format!("Symlink in path: {rel}"),
+        ));
+    }
+    Ok(path)
+}
+
+/// Atomically create a file. Identical retries succeed without replacing it.
+pub fn write_new(path: &Path, bytes: &[u8]) -> Result<bool> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Error::new("invalid_path", "No parent folder."))?;
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    match temp.persist_noclobber(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !path.is_symlink()
+                && path.is_file()
+                && fs::metadata(path)?.len() == bytes.len() as u64
+                && fs::read(path)? == bytes
+            {
+                Ok(true)
+            } else {
+                Err(Error::new(
+                    "file_conflict",
+                    format!("A different file already exists at {}.", path.display()),
+                ))
+            }
+        }
+        Err(e) => Err(e.error.into()),
+    }
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -89,7 +139,7 @@ pub fn walk(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
             } else {
                 format!("{rel}/{name}")
             };
-            let meta = fs::metadata(e.path())?;
+            let meta = e.file_type()?;
             if meta.is_dir() {
                 go(&e.path(), &path, out)?;
             } else if meta.is_file() {
@@ -99,13 +149,21 @@ pub fn walk(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
         Ok(())
     }
     let mut out = BTreeMap::new();
-    if root.is_dir() {
+    if root.is_dir() && !root.is_symlink() {
         go(root, "", &mut out)?;
     }
     Ok(out)
 }
 
-pub struct Lock(#[allow(dead_code)] File);
+pub struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A concurrent process spawn can keep a duplicate open until exec.
+        // Release the deployment lock when this guard leaves scope.
+        let _ = self.0.unlock();
+    }
+}
 
 impl Lock {
     pub fn take(path: &Path) -> Result<Self> {
@@ -160,6 +218,18 @@ pub fn same_drive(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_releases_even_if_a_child_still_has_the_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lock");
+        let lock = Lock::take(&path).unwrap();
+        let _inherited = lock.0.try_clone().unwrap();
+        assert!(Lock::take(&path).is_err());
+        drop(lock);
+        Lock::take(&path).unwrap();
+    }
 
     #[test]
     fn rejects_unsafe_paths() {

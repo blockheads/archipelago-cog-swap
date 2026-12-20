@@ -203,7 +203,8 @@ impl HostSession {
             let mut worlds: Vec<PathBuf> = fs::read_dir(&ap_env.custom_worlds)?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
-                    p.is_file()
+                    !p.is_symlink()
+                        && p.is_file()
                         && p.extension()
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("apworld"))
@@ -224,23 +225,54 @@ impl HostSession {
             }
         }
 
-        // 2. Generated per-slot patch files from <session>/patches/
-        let patch_files = files::walk(&self.patches_dir())?;
-        if !patch_files.is_empty() {
-            let rels: Vec<String> = patch_files.keys().cloned().collect();
-            let paths: Vec<PathBuf> = patch_files.values().cloned().collect();
-            let hashes = cache.many(&paths)?;
-            for ((rel, path), (size, h)) in rels.into_iter().zip(paths).zip(hashes) {
-                let slot_name = infer_slot_from_patch_path(&rel);
-                file_map.insert(h.clone(), path);
-                entries.push(Entry {
-                    path: format!("acs_patches/{rel}"),
-                    size,
-                    hash: h,
-                    kind: FileKind::Patch,
-                    slot_name,
-                });
+        // Resolve by the same AP slot IDs the engine checked during generation.
+        // Old engines and file-only hosts may lack this map.
+        let mut seed_name = None;
+        let mut active_players: Vec<PlayerSummary> = vec![];
+        let mut owners = None;
+        if let Some(eng) = engine.filter(|_| self.multidata_path().is_file()) {
+            let save = self.save_path();
+            let info = eng.inspect(
+                Some(&ap_env.root),
+                &self.multidata_path(),
+                save.is_file().then_some(save.as_path()),
+            )?;
+            seed_name = info.seed_name;
+            active_players = info.active_players;
+            owners = info.patch_owners;
+        }
+        let mut patches = vec![];
+        let staged = if owners.is_none() {
+            self.list_staged_yamls()?
+        } else {
+            vec![]
+        };
+        for (rel, path) in files::walk(&self.patches_dir())? {
+            if !crate::pack::player_file(&rel) || files::relative(&rel).is_err() {
+                continue;
             }
+            let name = if let Some(map) = &owners {
+                map.get(&rel)
+                    .and_then(|id| active_players.iter().find(|p| p.slot == *id))
+                    .map(|p| p.name.clone())
+            } else {
+                legacy_owner(&rel, &path, &active_players, &staged)
+            };
+            if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+                patches.push((rel, path, name));
+            }
+        }
+        let paths: Vec<_> = patches.iter().map(|(_, p, _)| p.clone()).collect();
+        let hashes = cache.many(&paths)?;
+        for ((rel, path, name), (size, hash)) in patches.into_iter().zip(hashes) {
+            file_map.insert(hash.clone(), path);
+            entries.push(Entry {
+                path: format!("acs_patches/{rel}"),
+                size,
+                hash,
+                kind: FileKind::Patch,
+                slot_name: Some(name),
+            });
         }
 
         // 3. Optional YAML templates
@@ -265,23 +297,6 @@ impl HostSession {
                     kind: FileKind::Template,
                     slot_name: None,
                 });
-            }
-        }
-
-        // 4. Inspect current.archipelago + current.apsave (if present) for live player/check stats.
-        let mut seed_name = None;
-        let mut active_players: Vec<PlayerSummary> = vec![];
-        if self.multidata_path().is_file() {
-            if let Some(eng) = engine {
-                let save_opt = self.save_path().is_file().then(|| self.save_path());
-                if let Ok(info) = eng.inspect(
-                    Some(&ap_env.root),
-                    &self.multidata_path(),
-                    save_opt.as_deref(),
-                ) {
-                    seed_name = info.seed_name;
-                    active_players = info.active_players;
-                }
             }
         }
 
@@ -426,25 +441,118 @@ pub fn parse_yaml_summary(text: &str, fallback_file: &str) -> (String, String) {
     )
 }
 
-fn infer_slot_from_patch_path(rel: &str) -> Option<String> {
-    // If stored as `<SlotName>/file.ap...`, use the folder name.
-    if let Some((dir, _)) = rel.split_once('/') {
-        if !dir.is_empty() {
-            return Some(dir.to_owned());
+/// File-only hosts can read APPlayerContainer metadata without Python.
+/// Use an explicit slot suffix only for legacy patches without a manifest.
+fn legacy_owner(
+    rel: &str,
+    path: &Path,
+    players: &[PlayerSummary],
+    staged: &[StagedYaml],
+) -> Option<String> {
+    use std::io::Read;
+    let numeric = crate::pack::filename_slot(rel);
+    if let Some(id) = numeric.filter(|_| !players.is_empty()) {
+        return players
+            .iter()
+            .find(|p| p.slot == id)
+            .map(|p| p.name.clone());
+    }
+    let is_mod = rel.to_ascii_lowercase().ends_with(".zip");
+    let archive = zip::ZipArchive::new(fs::File::open(path).ok()?);
+    if let Ok(mut zip) = archive {
+        if let Ok(entry) = zip.by_name("archipelago.json") {
+            let manifest: serde_json::Value = serde_json::from_reader(entry.take(65537)).ok()?;
+            if let Some(name) = manifest["player_name"].as_str() {
+                return Some(name.to_owned());
+            }
+        }
+    } else if is_mod {
+        return None;
+    }
+    if numeric.is_some() {
+        let stem = path.file_stem()?.to_str()?;
+        if is_mod {
+            // AP-<seed>-P<n>-<name>[-DDMonYYYY-hhmmss]_<version>.zip
+            let (_, rest) = stem.strip_prefix("AP-")?.split_once("-P")?;
+            let (_, label) = rest.split_once('-')?;
+            let (label, version) = label.rsplit_once('_')?;
+            if !version.split('.').all(|n| n.parse::<u32>().is_ok()) {
+                return None;
+            }
+            let mut parts = label.rsplitn(3, '-');
+            if let (Some(time), Some(date), Some(name)) = (parts.next(), parts.next(), parts.next())
+            {
+                if time.len() == 6
+                    && time.bytes().all(|b| b.is_ascii_digit())
+                    && date.len() == 9
+                    && date.bytes().enumerate().all(|(i, b)| {
+                        if (2..5).contains(&i) {
+                            b.is_ascii_alphabetic()
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+                {
+                    return Some(name.to_owned());
+                }
+            }
+            return Some(label.to_owned());
+        }
+        if let Some(name) = stem.splitn(4, '_').nth(3) {
+            return Some(name.to_owned());
         }
     }
-    // Otherwise check standard AP naming `AP_<seed>_P<num>_<PlayerName>.<ext>`
-    let stem = Path::new(rel).file_stem()?.to_str()?;
-    let parts: Vec<&str> = stem.splitn(4, '_').collect();
-    if parts.len() == 4 && parts[0] == "AP" && parts[2].starts_with('P') {
-        return Some(parts[3].to_owned());
+    if is_mod {
+        return None;
     }
-    None
+    let (folder, _) = rel.split_once('/')?;
+    if path
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .starts_with("ap")
+    {
+        return Some(folder.to_owned());
+    }
+    staged
+        .iter()
+        .find(|p| p.name == folder)
+        .map(|p| p.name.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_only_host_uses_ap_names_without_broadcasting_unowned_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = HostSession::open(&tmp.path().join("session")).unwrap();
+        let patches = session.patches_dir();
+        let ap = ApEnv::from_root(tmp.path(), None).unwrap();
+        for (name, member) in [
+            ("AP-99-P2-Steel_0.6.8.zip", "AP-99-P2-Steel/control.lua"),
+            ("AP-99-P4-Sora-20Dec2026-000810_0.6.8.zip", "mod.yml"),
+            ("unrelated.zip", "README"),
+        ] {
+            let mut zip = zip::ZipWriter::new(fs::File::create(patches.join(name)).unwrap());
+            zip.start_file(member, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        fs::write(patches.join("AP_99_P1_Blue_Fox.apcivvi"), b"example").unwrap();
+        fs::create_dir(patches.join("misc")).unwrap();
+        fs::write(patches.join("misc/unrelated.txt"), b"private").unwrap();
+        let pack = session
+            .build_published(&ap, None, "room", "localhost", false, false, false)
+            .unwrap()
+            .pack;
+        assert_eq!(pack.files.len(), 3);
+        for name in ["Steel", "Sora", "Blue Fox"] {
+            assert_eq!(crate::sync::select_entries(&pack, Some(name)).len(), 1);
+        }
+        assert!(crate::sync::select_entries(&pack, None).is_empty());
+    }
 
     #[test]
     fn staged_yamls_remove_and_publish_pack() {

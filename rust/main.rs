@@ -11,7 +11,7 @@ use archipelago_cog_swap::{
     server::{ServerConfig, ServerSupervisor},
     size,
     store::Store,
-    sync, Error, Result,
+    sync, uploads, Error, Result,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -114,7 +114,7 @@ enum Command {
     Join {
         /// Host room code (<endpoint_id>:<token>). Defaults to your last joined code.
         code: Option<String>,
-        /// Your slot name (filters downloaded patch files to your slot when specified).
+        /// Slot to download player files for. Without a slot only shared files sync.
         #[arg(long)]
         slot: Option<String>,
         /// Keep running and auto-sync whenever the host triggers /cog-swap.
@@ -144,9 +144,23 @@ enum Command {
         file: PathBuf,
         /// Host room code (defaults to last joined code).
         code: Option<String>,
+        /// Include the matching local custom world for host review.
+        #[arg(long)]
+        with_world: bool,
         /// Optional filename override on the host.
         #[arg(long)]
         name: Option<String>,
+        #[arg(long, hide = true)]
+        peer_address: Option<SocketAddr>,
+    },
+    /// Submit an .apworld or game data file for approval by the host.
+    PushFile {
+        file: PathBuf,
+        /// Host room code (defaults to last joined code).
+        code: Option<String>,
+        /// Target relative to AP, e.g. sm64hack_jsons/custom_jsons/course.json.
+        #[arg(long)]
+        path: Option<String>,
         #[arg(long, hide = true)]
         peer_address: Option<SocketAddr>,
     },
@@ -386,7 +400,13 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             let inbox = YamlInbox {
                 players_dir: host_session.players_dir(),
                 token: Some(token.clone()),
-                on_received: None,
+                on_received: Some(Arc::new(|fname, _| {
+                    if !fname.to_ascii_lowercase().ends_with(".yaml")
+                        && !fname.to_ascii_lowercase().ends_with(".yml")
+                    {
+                        eprintln!("Pending file {fname}. Review with /inbox.");
+                    }
+                })),
             };
             let shared = SharedState::new(published, Some(inbox))?;
             if tunnel_enabled {
@@ -407,7 +427,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             } else {
                 eprintln!("  AP Server: {server_address}");
             }
-            eprintln!("  Commands:  /cog-swap [--dry-run] | /roster | /remove <name> | /generate | /sync-refresh | /quit");
+            eprintln!("  Commands:  /cog-swap [--dry-run] | /roster | /remove <name> | /generate | /sync-refresh | /inbox | /accept <file> | /reject <file> | /quit");
             eprintln!("========================================================");
 
             let mut supervisor: Option<ServerSupervisor> = None;
@@ -475,7 +495,35 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                     }
                     continue;
                 }
-                if trimmed == "/sync-refresh" {
+                if trimmed == "/inbox" {
+                    eprintln!("Pending files in .acs-inbox/. Only accept trusted files. Worlds execute code and are shared with players.");
+                    for file in uploads::pending(&host_session.players_dir())? {
+                        eprintln!("  {file}");
+                    }
+                    continue;
+                }
+                let mut refresh = trimmed == "/sync-refresh";
+                if let Some(rel) = trimmed
+                    .strip_prefix("/accept ")
+                    .or_else(|| trimmed.strip_prefix("/reject "))
+                {
+                    let accept = trimmed.starts_with("/accept ");
+                    match uploads::review(&host_session.players_dir(), &ap_env.root, rel, accept) {
+                        Ok(()) if accept => {
+                            eprintln!("Installed {rel}.");
+                            refresh = true;
+                        }
+                        Ok(()) => {
+                            eprintln!("Discarded {rel}.");
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("Review failed: {e}");
+                            continue;
+                        }
+                    }
+                }
+                if refresh {
                     match host_session.build_published(
                         &ap_env,
                         engine.as_ref(),
@@ -508,7 +556,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                                 res.seed_name,
                                 res.players.len()
                             );
-                            if let Ok(p) = host_session.build_published(
+                            match host_session.build_published(
                                 &ap_env,
                                 Some(eng),
                                 &name,
@@ -517,7 +565,10 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                                 tunnel_enabled,
                                 templates,
                             ) {
-                                let _ = shared.update(p);
+                                Ok(p) => shared.update(p)?,
+                                Err(e) => eprintln!(
+                                    "Generated the world, but publishing files failed. {e}"
+                                ),
                             }
                             if !no_server {
                                 if let Ok(cmd) = ap_env.require_server_cmd() {
@@ -559,7 +610,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                         Ok(report) => {
                             print_cog_swap_report(&report);
                             if !dry_run {
-                                if let Ok(p) = host_session.build_published(
+                                match host_session.build_published(
                                     &ap_env,
                                     Some(eng),
                                     &name,
@@ -568,11 +619,16 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                                     tunnel_enabled,
                                     templates,
                                 ) {
-                                    let _ = shared.update(p);
-                                    eprintln!(
+                                    Ok(p) => {
+                                        shared.update(p)?;
+                                        eprintln!(
                                         "Published epoch {} over P2P (watching clients will auto-sync).",
                                         report.epoch
                                     );
+                                    }
+                                    Err(e) => eprintln!(
+                                        "Applied the swap, but publishing files failed. {e}"
+                                    ),
                                 }
                                 if let Some(sup) = supervisor.as_mut() {
                                     if let Err(e) = sup.restart_with(&host_session.multidata_path())
@@ -631,6 +687,9 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             let store = Store::open(&settings.resolved_store()?)?;
             let slot_name = slot.or_else(|| settings.slot_name.clone());
 
+            if interactive && slot_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                eprintln!("Syncing shared worlds and templates. Use --slot <name> to download your player files.");
+            }
             let summary = sync::join_and_sync(
                 &room_code,
                 peer_address,
@@ -638,6 +697,28 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                 &store,
                 slot_name.as_deref(),
             )?;
+
+            if interactive {
+                if let (Some(slot), Some(pack)) = (slot_name.as_deref(), store.pack()?) {
+                    let files: Vec<_> = sync::select_entries(&pack, Some(slot))
+                        .into_iter()
+                        .filter(|e| e.kind == archipelago_cog_swap::pack::FileKind::Patch)
+                        .collect();
+                    for entry in &files {
+                        eprintln!("{}", ap_env.root.join(&entry.path).display());
+                    }
+                    if let Some(player) = pack
+                        .room
+                        .active_players
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(slot.trim()))
+                    {
+                        let (hint, guide) =
+                            archipelago_cog_swap::play::guide(&player.game, !files.is_empty());
+                        eprintln!("{} · {}\n{hint}\n{guide}", player.name, player.game);
+                    }
+                }
+            }
 
             if watch {
                 let _tunnel = if store
@@ -701,8 +782,35 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             Ok(json!({"local_port": local_port, "stopped": true}))
         }
 
+        Command::PushFile {
+            file,
+            code,
+            path,
+            peer_address,
+        } => {
+            let code = resolve_code(code, &settings)?;
+            let rel = if let Some(path) = path {
+                path
+            } else if file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("apworld"))
+            {
+                file.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                uploads::data_path(&resolve_ap(&settings)?.root, &file)?
+            };
+            let kept = peer::upload_file(&code, peer_address, &file, &rel)?;
+            if interactive {
+                eprintln!("Sent {rel} for host approval.");
+            }
+            Ok(json!({"uploaded":rel,"pending":true,"kept_existing":kept}))
+        }
         Command::PushYaml {
             file,
+            with_world,
             code,
             name,
             peer_address,
@@ -712,7 +820,29 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             if interactive {
                 eprintln!("Sent {saved} to host (auto-accepted into Players/).");
             }
-            Ok(json!({"uploaded": saved}))
+            let mut world_sent = None;
+            if with_world {
+                let game = archipelago_cog_swap::host::parse_yaml_summary(
+                    &std::fs::read_to_string(&file)?,
+                    &saved,
+                )
+                .1;
+                let world =
+                    ap_env::find_apworld_for_game(&resolve_ap(&settings)?.custom_worlds, &game)
+                        .ok_or_else(|| {
+                            Error::new(
+                                "missing_world",
+                                format!("Sent {saved}. No local custom world found for {game}."),
+                            )
+                        })?;
+                let name = world.file_name().unwrap_or_default().to_string_lossy();
+                peer::upload_file(&room_code, peer_address, &world, &name)?;
+                if interactive {
+                    eprintln!("Sent {name} for host approval.");
+                }
+                world_sent = Some(world);
+            }
+            Ok(json!({"uploaded": saved, "world": world_sent}))
         }
 
         Command::Disable => {

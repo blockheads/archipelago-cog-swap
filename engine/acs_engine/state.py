@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .ap_loader import ArchipelagoEnv, restricted_loads, safe_dumps
+from .artifacts import player_files
 
 DEFAULT_MULTIDATA_VERSION = 3
 DEFAULT_SAVE_VERSION = 2
@@ -210,6 +211,7 @@ def inspect_session(
         "seed_name": multidata.get("seed_name"),
         "player_count": len(players),
         "active_players": players,
+        "patch_owners": player_files(multidata_path.parent / "patches", slots),
     }
 
 

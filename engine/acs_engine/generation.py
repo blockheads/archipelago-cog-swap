@@ -80,11 +80,15 @@ def _link_or_copy(source: Path, dest: Path) -> None:
 
 
 def _copy_world_data(source: Path, dest: Path) -> None:
-    """Worlds can store and update JSON resources under AP's user directory."""
+    """Worlds can store and update game resources under AP's user directory."""
     for folder, dirs, files in os.walk(source):
         base = Path(folder)
         dirs[:] = [name for name in dirs if not name.startswith(".") and not (base / name).is_symlink()]
-        resources = [name for name in files if name.lower().endswith(".json")]
+        resources = [
+            name for name in files
+            if name.lower().endswith((".json", ".txt", ".csv", ".xml"))
+            and not (base / name).is_symlink()
+        ]
         if not resources:
             continue
         target = dest / base.relative_to(source)
@@ -140,7 +144,7 @@ def generate_swap(
             and not source.is_symlink()
             and not source.name.startswith(".")
             and source.name.casefold()
-            not in {"custom_worlds", "players", "logs", "output", "backups", "saves"}
+            not in {"custom_worlds", "players", "logs", "output", "backups", "saves", "acs_patches", "acs_templates"}
             and not runtime.is_relative_to(source)
         ):
             _copy_world_data(source, runtime / source.name)
