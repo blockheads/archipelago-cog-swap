@@ -6,7 +6,9 @@ The desktop app uses **Play** for both players and administrators. Keep the exis
 
 ## In the app
 
-**Play → Room administration** opens automatically for a saved administrator. Refresh before reviewing the staged roster. Uploads add YAMLs for the next operation. An identical retry is safe. To replace a different YAML with the same filename, remove its staged entry first. Player codes are shared, so slot names alone do not establish ownership.
+In **Play**, choose a saved **Server** or use **New server** to paste your player room code. Click **Connect** to start syncing. The **Sync log** shows the full destination of each file. **Disconnect** stops automatic updates and lets you choose a different room. Enter the game address in the game client.
+
+**Play → Room administration** opens automatically for a saved administrator after connecting. Refresh before reviewing the staged roster. Uploads add YAMLs for the next operation. An identical retry is safe. To replace a different YAML with the same filename, remove its staged entry first. Player codes are shared, so slot names alone do not establish ownership.
 
 * **Player** can submit YAMLs, propose dependencies, select a slot, sync, and play.
 * **Administrator** can also remove and undo staged entries, preview and apply swaps. A successful preview unlocks **Apply swap** for the current roster. Type `SWAP` to confirm. Changing the roster requires another preview.

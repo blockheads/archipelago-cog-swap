@@ -26,6 +26,35 @@ pub struct SyncSummary {
     pub deploy: DeployReport,
 }
 
+fn log_sync(pack: &Pack, slot: Option<&str>, entries: &[&Entry], deploy: &DeployReport) {
+    let player = slot.map(str::trim).filter(|s| !s.is_empty());
+    let note = if entries.iter().any(|e| e.kind == FileKind::Patch) {
+        ""
+    } else if player.is_some() {
+        " No player patch in this sync."
+    } else {
+        " Select a player for slot files."
+    };
+    crate::say(
+        "synced",
+        &format!(
+            "Synced {} · game {} · {} · {} written, {} unchanged, {} removed.{note}",
+            pack.name,
+            pack.room.epoch,
+            player.unwrap_or("shared files"),
+            deploy.placed,
+            deploy.unchanged,
+            deploy.removed,
+        ),
+        serde_json::json!({
+            "pack": pack.name, "epoch": pack.room.epoch, "server": pack.room.server_address,
+            "slot": player, "placed": deploy.placed, "unchanged": deploy.unchanged,
+            "removed": deploy.removed,
+        }),
+    );
+    deploy.log_files();
+}
+
 /// Before a slot is selected only shared worlds and templates are deployed.
 /// A legacy host may have published sanitized names or unlabelled ZIPs.
 pub fn select_entries<'a>(pack: &'a Pack, slot_name: Option<&str>) -> Vec<&'a Entry> {
@@ -76,17 +105,36 @@ pub fn join_and_sync(
     store: &Store,
     slot_name: Option<&str>,
 ) -> Result<SyncSummary> {
+    join_until_stopped(
+        code,
+        direct,
+        ap_root,
+        store,
+        slot_name,
+        &AtomicBool::new(false),
+    )
+}
+
+/// A GUI can close the selected server while a request is in flight.
+pub fn join_until_stopped(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    ap_root: &Path,
+    store: &Store,
+    slot_name: Option<&str>,
+    stop: &AtomicBool,
+) -> Result<SyncSummary> {
     if code.dedicated() {
         return dedicated_sync(
             &peer::dedicated::Client::new(code, direct),
             ap_root,
             store,
             slot_name,
-            None,
+            Some(stop),
         );
     }
     let pack = peer::fetch_pack(code, direct)?;
-    apply_fetched_pack(code, direct, &pack, ap_root, store, slot_name)
+    apply_unless_stopped(code, direct, &pack, ap_root, store, slot_name, stop)
 }
 
 pub fn apply_fetched_pack(
@@ -96,6 +144,26 @@ pub fn apply_fetched_pack(
     ap_root: &Path,
     store: &Store,
     slot_name: Option<&str>,
+) -> Result<SyncSummary> {
+    apply_unless_stopped(
+        code,
+        direct,
+        pack,
+        ap_root,
+        store,
+        slot_name,
+        &AtomicBool::new(false),
+    )
+}
+
+fn apply_unless_stopped(
+    code: &RoomCode,
+    direct: Option<SocketAddr>,
+    pack: &Pack,
+    ap_root: &Path,
+    store: &Store,
+    slot_name: Option<&str>,
+    stop: &AtomicBool,
 ) -> Result<SyncSummary> {
     let selected = select_entries(pack, slot_name);
     let mut missing: Vec<(String, u64)> = vec![];
@@ -110,23 +178,14 @@ pub fn apply_fetched_pack(
     if !missing.is_empty() {
         peer::fetch_files(code, direct, store, &missing)?;
     }
-    store.set_pack(pack)?;
-
+    if stop.load(Ordering::Relaxed) {
+        return Err(crate::Error::new("cancelled", "Room disconnected."));
+    }
+    crate::check_cancel()?;
     let target = Target::new(ap_root.to_path_buf());
     let deploy = target.apply(pack, &selected, store)?;
-
-    crate::say(
-        "synced",
-        &format!(
-            "Synced '{}' (epoch {}) -> {} placed, {} unchanged. Connect your client to: {}",
-            pack.name, pack.room.epoch, deploy.placed, deploy.unchanged, pack.room.server_address
-        ),
-        serde_json::json!({
-            "pack": pack.name,
-            "epoch": pack.room.epoch,
-            "server": pack.room.server_address,
-        }),
-    );
+    log_sync(pack, slot_name, &selected, &deploy);
+    store.set_pack(pack)?;
 
     Ok(SyncSummary {
         pack_name: pack.name.clone(),
@@ -194,6 +253,9 @@ pub fn watch_with_callback<F: FnMut(&Pack, bool)>(
                 }
                 Ok(())
             })();
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             if let Err(e) = result {
                 crate::say(
                     "sync_error",
@@ -220,9 +282,14 @@ pub fn watch_with_callback<F: FnMut(&Pack, bool)>(
                                 ),
                                 serde_json::json!({"epoch": pack.room.epoch}),
                             );
-                            apply_fetched_pack(code, direct, &pack, ap_root, store, slot_name)
-                                .map(|_| ())
+                            apply_unless_stopped(
+                                code, direct, &pack, ap_root, store, slot_name, stop,
+                            )
+                            .map(|_| ())
                         };
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                         if let Err(e) = result {
                             crate::say(
                                 "sync_error",
@@ -365,7 +432,9 @@ fn dedicated_sync(
             "Room changed during sync. Reconnect to refresh.",
         ));
     }
+    crate::check_cancel()?;
     let deploy = Target::new(ap_root.to_owned()).apply(&pack, &selected, store)?;
+    log_sync(&pack, slot_name, &selected, &deploy);
     store.set_pack(&pack)?;
     Ok(SyncSummary {
         pack_name: pack.name,

@@ -861,9 +861,6 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                         .into_iter()
                         .filter(|e| e.kind == archipelago_cog_swap::pack::FileKind::Patch)
                         .collect();
-                    for entry in &files {
-                        eprintln!("{}", ap_env.root.join(&entry.path).display());
-                    }
                     if let Some(player) = pack
                         .room
                         .active_players
@@ -878,6 +875,9 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
             }
 
             let tunneled = store.pack()?.is_some_and(|p| p.room.tunnel_enabled);
+            if interactive && !tunneled {
+                eprintln!("Connect your game client to {}", summary.server_address);
+            }
             if interactive && tunneled && !watch {
                 eprintln!("Use join --watch or acs tunnel to open the game connection.");
             }
@@ -994,6 +994,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
         Command::Disable => {
             let ap_env = resolve_ap(&settings)?;
             let report = Target::new(ap_env.root).disable()?;
+            report.log_files();
             if interactive {
                 eprintln!(
                     "Restored Archipelago folder: removed {} synced files, restored {} backups.",

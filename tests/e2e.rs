@@ -114,6 +114,14 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
     let joined = run_cli(&["join", &room_code, "--peer-address", &direct_addr]);
     assert_eq!(joined["pack_name"], "E2E Multiworld");
     assert_eq!(joined["epoch"], 1);
+    let destinations = joined["deploy"]["files"].as_array().unwrap();
+    assert!(destinations.iter().any(|file| file["action"] == "installed"
+        && std::path::Path::new(file["path"].as_str().unwrap())
+            .ends_with("acs_patches/AP_777_P1_Alice.apz3")));
+    assert!(destinations.iter().all(|file| {
+        let path = file["path"].as_str().unwrap();
+        std::path::Path::new(path).is_absolute() && !path.contains("P2_Bob")
+    }));
     assert_eq!(
         fs::read(client_ap.join("custom_worlds/my_game.apworld")).unwrap(),
         b"host-apworld-v1"
@@ -262,6 +270,12 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
     // Client re-runs `acs join` (in-place update, preserving original user backup!)
     let rejoined = run_cli(&["join", "--peer-address", &direct_addr]);
     assert_eq!(rejoined["epoch"], 2);
+    assert!(rejoined["deploy"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file["action"] == "updated"
+            && file["path"].as_str().unwrap().ends_with("my_game.apworld")));
     assert_eq!(
         fs::read(client_ap.join("custom_worlds/my_game.apworld")).unwrap(),
         b"host-apworld-v2"

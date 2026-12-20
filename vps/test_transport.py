@@ -187,9 +187,12 @@ def test_dedicated_protocol(tmp_path, tunnel):
                 }
             )
         )
-        cli(second, "join", "--slot", "Bob")
+        joined = cli(second, "join", "--slot", "Bob")
         (patch,) = list((second / "acs_patches").iterdir())
         assert "_P2_Bob_" in patch.name
+        assert {"action": "installed", "path": str(patch.resolve())} in joined["deploy"]["files"]
+        repeated = cli(second, "join", "--slot", "Bob")
+        assert {"action": "unchanged", "path": str(patch.resolve())} in repeated["deploy"]["files"]
         # Seed S124 is rejected by the game probe. Restore S123 and leave
         # both counters alone, with a backup of the final save.
         (second / "Generate.py").write_text(generator)

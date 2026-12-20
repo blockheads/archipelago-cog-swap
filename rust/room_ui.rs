@@ -23,6 +23,10 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn request(&mut self, ctx: &egui::Context, room: &RoomCode, action: Action, value: String) {
         let code = room.clone();
         let save = std::mem::take(&mut self.password);
@@ -289,6 +293,18 @@ pub struct DesktopPanel {
 }
 
 impl DesktopPanel {
+    pub fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+
+    pub fn connected(&self) -> bool {
+        self.review.is_some()
+    }
+
+    pub fn draft(&self) -> bool {
+        self.review.as_ref().is_some_and(|r| r.state.version == 0)
+    }
+
     pub fn refresh(&mut self) {
         self.refresh = true;
     }

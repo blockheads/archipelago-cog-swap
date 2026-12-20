@@ -4,7 +4,7 @@ Syncs Archipelago `.apworld`s and patch files from the host to friends, tunnels 
 
 ## ACS Desktop and Dedicated pilot
 
-Use the same Windows or Linux Desktop for play and local generation. Paste a Dedicated room code into **Play**, review new APWorld digests, select your slot and click **Play**. Anyone with the code and compatible generation tools can preview a roster change and apply it. Dedicated runs MultiServer and handles transfers, backups and recovery. Keep this pilot on a separate room code. In tunneled rooms each PC uses **Copy address** after pressing **Play** and keeps ACS open while playing.
+Use the same Windows or Linux Desktop for play and local generation. In **Play**, select a server or paste a Dedicated room code, then click **Connect**. Review new APWorld digests, select your slot and click **Play**. Anyone with the code and compatible generation tools can preview a roster change and apply it. Dedicated runs MultiServer and handles transfers, backups and recovery. Keep this pilot on a separate room code. In tunneled rooms each PC uses **Copy address** after pressing **Play** and keeps ACS open while playing.
 
 [Player walkthrough](vps/PLAY.md) · [Setup, controls and recovery](vps/DEDICATED.md) · [Design and validation](vps/desktop-swap-plan.md)
 
@@ -31,10 +31,10 @@ For the command line, `acs update --check` reports availability and `acs update`
 
 1. Open `acs` (on Linux, mark it executable first).
 2. Make sure **Archipelago folder** points to your Archipelago / MultiworldGG install.
-3. Paste the **Room code** from the host.
+3. Under **Play → Server**, choose a saved room or click **New server** and paste the host's **Room code**. Give it an optional name. Click **Connect**. ACS remembers the server and player for your next session and waits for you to connect.
 4. Drop your player YAML to send it to the host and select your slot. If your slot already exists, you can click your name in the roster instead.
-5. Click **Copy** to get the server address. Use **Launch with patch** or follow your slot’s setup instructions. Keep ACS open while playing.
-6. Click **Restore** when you're done to put your original Archipelago files back.
+5. Check the **Sync log** for each file's full path and whether ACS installed, updated or reused it. **Open Archipelago folder** opens the destination folder. Click **Copy** next to the server address for your game client. Use **Launch with patch** or follow your slot’s setup instructions.
+6. Keep ACS open for automatic updates and tunneled gameplay. **Disconnect** stops syncing and lets you choose another server. **Restore** puts your original local files back. **Forget** removes the selected server from your saved list.
 
 ## Hosting a game
 

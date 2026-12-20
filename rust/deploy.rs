@@ -18,6 +18,23 @@ use std::{
 
 const STATE_DIR: &str = ".acs-deploy";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAction {
+    Installed,
+    Updated,
+    Unchanged,
+    BackedUp,
+    Removed,
+    Restored,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileChange {
+    pub action: FileAction,
+    pub path: PathBuf,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -55,6 +72,50 @@ pub struct DeployReport {
     pub backed_up: usize,
     pub restored: usize,
     pub unchanged: usize,
+    pub files: Vec<FileChange>,
+}
+
+impl DeployReport {
+    fn record(&mut self, action: FileAction, path: &Path) {
+        match action {
+            FileAction::Installed | FileAction::Updated => self.placed += 1,
+            FileAction::Unchanged => self.unchanged += 1,
+            FileAction::BackedUp => self.backed_up += 1,
+            FileAction::Removed => self.removed += 1,
+            FileAction::Restored => self.restored += 1,
+        }
+        self.files.push(FileChange {
+            action,
+            path: std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
+        });
+    }
+
+    pub fn log_files(&self) {
+        if self.files.is_empty() {
+            return;
+        }
+        // One log entry per batch keeps large syncs together in the GUI history.
+        let lines = self
+            .files
+            .iter()
+            .map(|file| {
+                let label = match file.action {
+                    FileAction::Installed => "Installed",
+                    FileAction::Updated => "Updated",
+                    FileAction::Unchanged => "Unchanged",
+                    FileAction::BackedUp => "Backed up",
+                    FileAction::Removed => "Removed",
+                    FileAction::Restored => "Restored",
+                };
+                format!("{label}  {}", file.path.display())
+            })
+            .collect::<Vec<_>>();
+        crate::say(
+            "sync_files",
+            &lines.join("\n"),
+            serde_json::json!({"files": self.files}),
+        );
+    }
 }
 
 pub struct Target {
@@ -177,13 +238,13 @@ impl Target {
                     let dst = self.backup_path(path);
                     if src.is_file() {
                         move_file(&src, &dst)?;
-                        report.backed_up += 1;
+                        report.record(FileAction::BackedUp, &dst);
                     }
                 }
                 Op::Place { path, hash } => {
                     let dest = self.ap_root.join(path);
                     place_from_store(&store.object(hash), &dest)?;
-                    report.placed += 1;
+                    report.record(FileAction::Installed, &dest);
                 }
             }
         }
@@ -280,14 +341,14 @@ impl Target {
             if !desired.contains_key(folded) {
                 let target = self.ap_root.join(old_path);
                 if target.is_file() {
-                    let _ = fs::remove_file(&target);
-                    report.removed += 1;
+                    fs::remove_file(&target)?;
+                    report.record(FileAction::Removed, &target);
                 }
                 if let Some(orig) = backed_up.remove(folded) {
                     let bk = self.backup_path(&orig);
                     if bk.is_file() {
                         move_file(&bk, &self.ap_root.join(&orig))?;
-                        report.restored += 1;
+                        report.record(FileAction::Restored, &self.ap_root.join(&orig));
                     }
                 }
             }
@@ -301,9 +362,10 @@ impl Target {
         for (folded, path) in new_backups {
             let dest = self.ap_root.join(&path);
             if dest.is_file() {
-                move_file(&dest, &self.backup_path(&path))?;
+                let backup = self.backup_path(&path);
+                move_file(&dest, &backup)?;
                 backed_up.insert(folded, path);
-                report.backed_up += 1;
+                report.record(FileAction::BackedUp, &backup);
             }
         }
 
@@ -312,7 +374,7 @@ impl Target {
         for (folded, e) in &desired {
             if let Some((_, old_hash)) = old_placed.get(folded) {
                 if old_hash == &e.hash && self.ap_root.join(&e.path).is_file() {
-                    report.unchanged += 1;
+                    report.record(FileAction::Unchanged, &self.ap_root.join(&e.path));
                     final_placed.push(Op::Place {
                         path: e.path.clone(),
                         hash: e.hash.clone(),
@@ -324,8 +386,13 @@ impl Target {
             if let Some(p) = dest.parent() {
                 fs::create_dir_all(p)?;
             }
+            let action = if dest.is_file() {
+                FileAction::Updated
+            } else {
+                FileAction::Installed
+            };
             place_from_store(&store.object(&e.hash), &dest)?;
-            report.placed += 1;
+            report.record(action, &dest);
             final_placed.push(Op::Place {
                 path: e.path.clone(),
                 hash: e.hash.clone(),
@@ -367,15 +434,15 @@ impl Target {
                 Op::Place { path, .. } => {
                     let p = self.ap_root.join(path);
                     if p.is_file() {
-                        let _ = fs::remove_file(&p);
-                        report.removed += 1;
+                        fs::remove_file(&p)?;
+                        report.record(FileAction::Removed, &p);
                     }
                 }
                 Op::Backup { path } => {
                     let bk = self.backup_path(path);
                     if bk.is_file() {
                         move_file(&bk, &self.ap_root.join(path))?;
-                        report.restored += 1;
+                        report.record(FileAction::Restored, &self.ap_root.join(path));
                     }
                 }
                 Op::Dir { path } => {
@@ -496,6 +563,19 @@ mod tests {
         let r1 = target.apply(&pack1, &refs1, &store).unwrap();
         assert_eq!(r1.backed_up, 1);
         assert_eq!(r1.placed, 2);
+        assert_eq!(r1.files[0].action, FileAction::BackedUp);
+        assert_eq!(
+            r1.files[0].path,
+            target.backup_path("custom_worlds/hk.apworld")
+        );
+        assert_eq!(r1.files[1].action, FileAction::Installed);
+        assert_eq!(r1.files[1].path, user_orig);
+        let repeated = target.apply(&pack1, &refs1, &store).unwrap();
+        assert_eq!(repeated.files.len(), 2);
+        assert!(repeated
+            .files
+            .iter()
+            .all(|f| f.action == FileAction::Unchanged && f.path.is_absolute()));
         assert_eq!(fs::read(&user_orig).unwrap(), b"host-hk-v1");
         assert_eq!(
             fs::read(cw.join("stardew.apworld")).unwrap(),
@@ -530,6 +610,16 @@ mod tests {
         let r2 = target.apply(&pack2, &refs2, &store).unwrap();
         assert_eq!(r2.removed, 1);
         assert_eq!(r2.placed, 2);
+        for (action, name) in [
+            (FileAction::Removed, "stardew.apworld"),
+            (FileAction::Updated, "hk.apworld"),
+            (FileAction::Installed, "factorio.apworld"),
+        ] {
+            assert!(r2
+                .files
+                .iter()
+                .any(|f| f.action == action && f.path == cw.join(name)));
+        }
         assert_eq!(fs::read(&user_orig).unwrap(), b"host-hk-v2");
         assert!(!cw.join("stardew.apworld").exists());
         assert_eq!(
@@ -540,6 +630,10 @@ mod tests {
         // Disable restores original user hk.apworld and removes host-added factorio.apworld.
         let rd = target.disable().unwrap();
         assert_eq!(rd.restored, 1);
+        assert!(rd
+            .files
+            .iter()
+            .any(|f| f.action == FileAction::Restored && f.path == user_orig));
         assert_eq!(fs::read(&user_orig).unwrap(), b"user-old-hk");
         assert!(!cw.join("factorio.apworld").exists());
         assert_eq!(target.state(), DeployState::Clean);

@@ -26,6 +26,14 @@ pub fn default_session() -> Result<PathBuf> {
     Ok(directory()?.join("session"))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedRoom {
+    pub code: String,
+    pub name: String,
+    #[serde(default)]
+    pub slot: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Settings {
     /// Path to any Archipelago or MultiworldGG root installation / checkout.
@@ -44,6 +52,9 @@ pub struct Settings {
     /// Last joined room code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_code: Option<String>,
+    /// Server choices are private, like the last room code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_rooms: Vec<SavedRoom>,
     /// Last used host session folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<PathBuf>,
@@ -56,6 +67,21 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn remember_room(&mut self, room: SavedRoom) {
+        self.saved_rooms.retain(|r| r.code != room.code);
+        self.last_code = Some(room.code.clone());
+        self.slot_name = (!room.slot.is_empty()).then(|| room.slot.clone());
+        self.saved_rooms.insert(0, room);
+    }
+
+    pub fn forget_room(&mut self, code: &str) {
+        self.saved_rooms.retain(|r| r.code != code);
+        if self.last_code.as_deref() == Some(code) {
+            self.last_code = None;
+            self.slot_name = None;
+        }
+    }
+
     pub fn speed_limit_bytes(&self) -> u64 {
         self.speed_limit
             .filter(|mb| mb.is_finite() && *mb > 0.0)
@@ -133,6 +159,25 @@ pub fn ask(question: &str, default: Option<&str>, interactive: bool) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_each_rooms_player_and_can_forget_one() {
+        let mut settings = Settings::default();
+        for (code, slot) in [("one", "A"), ("two", "B"), ("one", "C")] {
+            settings.remember_room(SavedRoom {
+                code: code.into(),
+                name: format!("Room {code}"),
+                slot: slot.into(),
+            });
+        }
+        let mut settings = Settings::from_settings(serde_json::to_value(&settings).unwrap());
+        assert_eq!(settings.saved_rooms.len(), 2);
+        assert_eq!(settings.saved_rooms[0].slot, "C");
+        assert_eq!(settings.saved_rooms[1].slot, "B");
+        settings.forget_room("one");
+        assert!(settings.last_code.is_none() && settings.slot_name.is_none());
+        assert_eq!(settings.saved_rooms[0].code, "two");
+    }
 
     #[test]
     fn migrates_old_bundled_engine_but_keeps_explicit_overrides() {

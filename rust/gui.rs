@@ -2,7 +2,7 @@
 use crate::update;
 use archipelago_cog_swap::{
     ap_env::{self, ApEnv},
-    config::Settings,
+    config::{SavedRoom, Settings},
     deploy::{DeployState, Target},
     engine::{CogSwapReport, EngineRunner},
     files::fold,
@@ -46,8 +46,9 @@ enum UiMsg {
     Updates(Updates),
     Log(String),
     Progress(String, f32),
-    PackLoaded(Box<Pack>),
-    TunnelReady(PeerTunnel),
+    PackLoaded(Arc<AtomicBool>, Box<Pack>),
+    TunnelReady(Arc<AtomicBool>, PeerTunnel),
+    SyncStatus(Arc<AtomicBool>, String),
     PickedFolder(PickKind, PathBuf),
     PickedFiles(PickKind, Vec<PathBuf>),
     YamlUploaded(Box<peer::PlayerUpload>),
@@ -102,6 +103,8 @@ struct App {
 
     // Play
     room_code_input: String,
+    room_name: String,
+    room_open: bool,
     room_panel: crate::room_ui::Panel,
     desktop_panel: crate::room_ui::DesktopPanel,
     slot_str: String,
@@ -112,7 +115,6 @@ struct App {
     tunnel: Option<PeerTunnel>,
     watching: bool,
     watch_stop: Arc<AtomicBool>,
-    last_synced_code: Option<String>,
 
     // Host
     session_dir_str: String,
@@ -146,7 +148,7 @@ fn prefers_x11(display: bool, wayland: bool) -> bool {
 pub fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([660.0, 620.0])
+            .with_inner_size([820.0, 680.0])
             .with_drag_and_drop(true)
             .with_title(concat!("Archipelago Cog Swap ", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
@@ -176,9 +178,21 @@ fn wide(text: &mut String) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text).desired_width(f32::INFINITY)
 }
 
+fn room_label(raw: &str, name: &str) -> String {
+    let Ok(code) = RoomCode::parse(raw) else {
+        return "New server".into();
+    };
+    let label = match name.trim() {
+        "" if code.dedicated() => "ACS Dedicated",
+        "" => "ACS room",
+        name => name,
+    };
+    format!("{label} · {}", &code.endpoint_id[..8])
+}
+
 impl App {
     fn new(ctx: &egui::Context) -> Self {
-        let settings = Settings::load().unwrap_or_default();
+        let mut settings = Settings::load().unwrap_or_default();
         let (tx, rx) = mpsc::channel();
 
         let log_tx = tx.clone();
@@ -209,21 +223,35 @@ impl App {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let loaded_pack = settings
-            .resolved_store()
-            .ok()
-            .and_then(|p| Store::open(&p).ok())
-            .and_then(|s| s.pack().ok().flatten());
+        let room_code_input = settings.last_code.clone().unwrap_or_default();
+        let room_name = settings
+            .saved_rooms
+            .iter()
+            .find(|r| r.code == room_code_input)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
+        if RoomCode::parse(&room_code_input).is_ok()
+            && !settings
+                .saved_rooms
+                .iter()
+                .any(|r| r.code == room_code_input)
+        {
+            settings.saved_rooms.push(SavedRoom {
+                code: room_code_input.clone(),
+                name: String::new(),
+                slot: settings.slot_name.clone().unwrap_or_default(),
+            });
+        }
 
         let initial_status = match ap_detected.as_ref().map(|r| Target::new(r.clone()).state()) {
             Some(DeployState::Loaded {
                 pack_name, epoch, ..
-            }) => format!("Synced: {pack_name} (epoch {epoch})."),
+            }) => format!("Disconnected. Last sync · {pack_name} · game {epoch}."),
             Some(DeployState::Interrupted) => {
-                "Previous sync was interrupted; click Sync or Restore.".into()
+                "Previous sync was interrupted. Connect again or click Restore.".into()
             }
-            Some(DeployState::Clean) => "Not synced.".into(),
-            None => "Set your Archipelago folder under Setup.".into(),
+            Some(DeployState::Clean) => "Disconnected.".into(),
+            None => "Choose your Archipelago folder.".into(),
         };
 
         let default_session = settings
@@ -235,7 +263,9 @@ impl App {
         let mut app = Self {
             mode: Mode::Play,
             updates: Updates::Idle,
-            room_code_input: settings.last_code.clone().unwrap_or_default(),
+            room_code_input,
+            room_name,
+            room_open: false,
             room_panel: Default::default(),
             desktop_panel: Default::default(),
             auto_dependencies: true,
@@ -252,11 +282,10 @@ impl App {
             store_str,
             engine_str,
             settings,
-            loaded_pack,
+            loaded_pack: None,
             tunnel: None,
             watching: false,
             watch_stop: Arc::new(AtomicBool::new(false)),
-            last_synced_code: None,
             session_dir_str: default_session.to_string_lossy().into_owned(),
             pack_name_str: String::new(),
             server_port_str: String::new(),
@@ -349,7 +378,10 @@ impl App {
                 }
                 UiMsg::Log(l) => self.push_log(l),
                 UiMsg::Progress(t, f) => self.progress = (f < 1.0).then_some((t, f)),
-                UiMsg::PackLoaded(p) => {
+                UiMsg::PackLoaded(stop, p) => {
+                    if stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     if self
                         .loaded_pack
                         .as_ref()
@@ -357,9 +389,21 @@ impl App {
                     {
                         self.desktop_panel.refresh();
                     }
+                    if self.room_name.trim().is_empty() && !self.is_dedicated() {
+                        self.room_name = p.name.clone();
+                    }
                     self.loaded_pack = Some(*p);
+                    self.remember_room();
                 }
-                UiMsg::TunnelReady(t) => {
+                UiMsg::SyncStatus(stop, message) => {
+                    if !stop.load(Ordering::Relaxed) {
+                        self.set_ok(message);
+                    }
+                }
+                UiMsg::TunnelReady(stop, t) => {
+                    if stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     self.push_log(format!("Tunnel open on 127.0.0.1:{}", t.local_addr.port()));
                     self.tunnel = Some(t);
                 }
@@ -412,9 +456,14 @@ impl App {
                 }
                 UiMsg::Status(m) => self.set_ok(m),
                 UiMsg::Error(e) => {
+                    if self.busy.as_deref() == Some("Syncing...") {
+                        self.watching = false;
+                        if !self.is_dedicated() {
+                            self.disconnect();
+                        }
+                    }
                     self.busy = None;
                     self.progress = None;
-                    self.watching = false;
                     self.set_err(e);
                 }
                 UiMsg::HostSwapDone {
@@ -601,6 +650,60 @@ impl App {
 
     // ---------------- Player Actions ----------------
 
+    fn remember_room(&mut self) {
+        let code = self.room_code_input.trim();
+        let slot = self.slot_str.trim();
+        let name = self.room_name.trim();
+        if self.settings.last_code.as_deref() == Some(code)
+            && self
+                .settings
+                .saved_rooms
+                .iter()
+                .any(|r| r.code == code && r.slot == slot && r.name == name)
+        {
+            return;
+        }
+        self.settings.remember_room(SavedRoom {
+            code: code.to_owned(),
+            name: name.to_owned(),
+            slot: slot.to_owned(),
+        });
+        if let Err(e) = self.settings.save() {
+            self.push_log(format!("Could not save this server. {}", e.message));
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.watch_stop.store(true, Ordering::Relaxed);
+        self.tunnel = None;
+        self.watching = false;
+        self.loaded_pack = None;
+        self.room_open = false;
+        self.room_panel = Default::default();
+        self.desktop_panel = Default::default();
+        self.set_ok("Disconnected. Synced files stay in your Archipelago folder.");
+    }
+
+    fn connect_room(&mut self, ctx: &egui::Context) {
+        let Ok(code) = RoomCode::parse(&self.room_code_input) else {
+            self.set_err(
+                "Paste an ACS room code here. Use the game address in your Archipelago client.",
+            );
+            return;
+        };
+        self.save_settings();
+        self.room_open = true;
+        self.logs.clear();
+        self.set_ok(format!(
+            "Connecting to {}…",
+            room_label(&self.room_code_input, &self.room_name)
+        ));
+        if !code.dedicated() {
+            self.sync_and_play(ctx);
+            self.room_open = self.watching;
+        }
+    }
+
     fn sync_and_play(&mut self, ctx: &egui::Context) {
         self.save_settings();
         let code_str = self.room_code_input.trim().to_owned();
@@ -626,9 +729,6 @@ impl App {
             }
         };
 
-        self.settings.last_code = Some(code_str.clone());
-        self.last_synced_code = Some(code_str);
-        let _ = self.settings.save();
         let slot = (!self.slot_str.trim().is_empty()).then(|| self.slot_str.trim().to_owned());
 
         self.watch_stop.store(true, Ordering::Relaxed);
@@ -640,28 +740,34 @@ impl App {
         CANCELLED.store(false, Ordering::Relaxed);
         self.busy = Some("Syncing...".into());
         self.error = None;
-        self.logs.clear();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
 
         std::thread::spawn(move || {
             let res = (|| -> Result<(String, u32, String)> {
                 let store = Store::open(&store_path)?;
-                let sum = sync::join_and_sync(&code, None, &ap_env.root, &store, slot.as_deref())?;
+                let sum = sync::join_until_stopped(
+                    &code,
+                    None,
+                    &ap_env.root,
+                    &store,
+                    slot.as_deref(),
+                    &new_watch_stop,
+                )?;
                 let mut connect_str = sum.server_address.clone();
                 if let Some(p) = store.pack()? {
                     let want_tunnel = p.room.tunnel_enabled;
-                    let _ = tx.send(UiMsg::PackLoaded(Box::new(p)));
+                    let _ = tx.send(UiMsg::PackLoaded(new_watch_stop.clone(), Box::new(p)));
                     if want_tunnel {
                         let tun = PeerTunnel::start(code.clone(), None, 38281)?;
                         connect_str = tun.local_addr.to_string();
-                        let _ = tx.send(UiMsg::TunnelReady(tun));
+                        let _ = tx.send(UiMsg::TunnelReady(new_watch_stop.clone(), tun));
                     }
                 }
                 Ok((
                     format!(
-                        "Synced '{}' (epoch {}). Connect to {connect_str}.",
-                        sum.pack_name, sum.epoch
+                        "Sync complete · {} written, {} unchanged · Connect to {connect_str}",
+                        sum.deploy.placed, sum.deploy.unchanged
                     ),
                     sum.epoch,
                     connect_str,
@@ -669,13 +775,17 @@ impl App {
             })();
             match res {
                 Ok((msg, initial_epoch, connect_str)) => {
-                    let _ = tx.send(UiMsg::Status(msg));
+                    if new_watch_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = tx.send(UiMsg::SyncStatus(new_watch_stop.clone(), msg));
                     let _ = tx.send(UiMsg::Done);
                     repaint.request_repaint();
                     if let Ok(store) = Store::open(&store_path) {
                         let tx_watch = tx.clone();
                         let repaint_watch = repaint.clone();
                         let mut last_epoch = initial_epoch;
+                        let stop = new_watch_stop.clone();
                         let _ = sync::watch_with_callback(
                             &code,
                             None,
@@ -685,7 +795,8 @@ impl App {
                             Duration::from_secs(4),
                             &new_watch_stop,
                             move |pack, progress_only| {
-                                let _ = tx_watch.send(UiMsg::PackLoaded(Box::new(pack.clone())));
+                                let _ = tx_watch
+                                    .send(UiMsg::PackLoaded(stop.clone(), Box::new(pack.clone())));
                                 if progress_only {
                                     repaint_watch.request_repaint();
                                     return;
@@ -702,7 +813,7 @@ impl App {
                                         pack.name, pack.room.epoch
                                     )
                                 };
-                                let _ = tx_watch.send(UiMsg::Status(note));
+                                let _ = tx_watch.send(UiMsg::SyncStatus(stop.clone(), note));
                                 repaint_watch.request_repaint();
                             },
                         );
@@ -720,26 +831,6 @@ impl App {
 
     fn is_dedicated(&self) -> bool {
         RoomCode::parse(self.room_code_input.trim()).is_ok_and(|r| r.dedicated())
-    }
-
-    fn maybe_auto_sync(&mut self, ctx: &egui::Context) {
-        if self.is_dedicated()
-            && (self.settings.last_code.as_deref() != Some(self.room_code_input.trim())
-                || self.slot_str.trim().is_empty()
-                || self.loaded_pack.is_none())
-        {
-            return;
-        }
-        if self.mode != Mode::Play || self.busy.is_some() {
-            return;
-        }
-        let trimmed = self.room_code_input.trim();
-        if trimmed.is_empty() || self.last_synced_code.as_deref() == Some(trimmed) {
-            return;
-        }
-        if RoomCode::parse(trimmed).is_ok() && self.resolved_ap_env().is_ok() {
-            self.sync_and_play(ctx);
-        }
     }
 
     fn ui_slot(
@@ -869,6 +960,10 @@ impl App {
     /// Queue one batch so selecting a YAML and its dependencies together
     /// lets the host review dependencies before seeing the staged YAML.
     fn send_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if !self.room_open {
+            self.set_err("Choose a server and click Connect before sending files.");
+            return;
+        }
         let result = (|| -> Result<_> {
             let code = RoomCode::parse(self.room_code_input.trim())?;
             let ap = self.resolved_ap_env()?;
@@ -954,9 +1049,7 @@ impl App {
     }
 
     fn disable_pack(&mut self) {
-        self.watch_stop.store(true, Ordering::Relaxed);
-        self.watching = false;
-        self.tunnel = None;
+        self.disconnect();
         let ap_env = match self.resolved_ap_env() {
             Ok(e) => e,
             Err(e) => {
@@ -965,10 +1058,13 @@ impl App {
             }
         };
         match Target::new(ap_env.root).disable() {
-            Ok(r) => self.set_ok(format!(
-                "Restored: removed {} synced files, restored {} original files.",
-                r.removed, r.restored
-            )),
+            Ok(r) => {
+                r.log_files();
+                self.set_ok(format!(
+                    "Removed {} synced files and restored {} originals.",
+                    r.removed, r.restored
+                ));
+            }
             Err(e) => self.set_err(e.message),
         }
     }
@@ -1458,7 +1554,6 @@ impl eframe::App for App {
             return;
         }
         self.handle_dropped_files(ctx);
-        self.maybe_auto_sync(ctx);
 
         if self.busy.is_some()
             || self.watching
@@ -1479,11 +1574,10 @@ impl eframe::App for App {
                     .selectable_value(&mut self.mode, Mode::Host, "Host")
                     .clicked()
                 {
-                    // Never let an in-flight Play auto-sync block switching to Host.
+                    // Cancel an in-flight sync before switching to Host.
                     if self.busy.as_deref() == Some("Syncing...") {
                         CANCELLED.store(true, Ordering::Relaxed);
-                        self.watch_stop.store(true, Ordering::Relaxed);
-                        self.watching = false;
+                        self.disconnect();
                         self.busy = None;
                         self.progress = None;
                     }
@@ -1515,7 +1609,7 @@ impl eframe::App for App {
 
             egui::ScrollArea::vertical()
                 .id_salt(if self.mode == Mode::Play { "play_panel" } else { "host_panel" })
-                .max_height((ui.available_height() - 110.0).max(160.0))
+                .max_height((ui.available_height() - 190.0).max(160.0))
                 .auto_shrink([false, true])
                 .show(ui, |ui| match self.mode {
                     Mode::Play => self.ui_play(ctx, ui),
@@ -1541,7 +1635,7 @@ impl eframe::App for App {
                 Mode::Host => {
                     if self.running_host.is_some() {
                         "Hosting live. Friends can sync and send player files."
-                    } else if self.status == "Not synced." {
+                    } else if self.status == "Disconnected." {
                         "Not hosting yet."
                     } else {
                         self.status.as_str()
@@ -1554,7 +1648,18 @@ impl eframe::App for App {
             }
             ui.separator();
 
-            // Plain log at the bottom (just like SkyrimModSync)
+            ui.horizontal(|ui| {
+                ui.strong(if self.mode == Mode::Play { "Sync log" } else { "Log" });
+                if ui.add_enabled(!self.logs.is_empty(), egui::Button::new(if self.copied("log") {"Copied"} else {"Copy log"})).clicked() {
+                    let text = self.logs.iter().cloned().collect::<Vec<_>>().join("\n");
+                    self.copy_text(ctx, "log", &text);
+                }
+                if self.mode == Mode::Play && ui.button("Open Archipelago folder").clicked() {
+                    if let Err(e) = self.resolved_ap_env().and_then(|ap| ap_env::open_folder(&ap.root)) {
+                        self.set_err(e.message);
+                    }
+                }
+            });
             egui::ScrollArea::vertical()
                 .id_salt("main_log")
                 .stick_to_bottom(true)
@@ -1562,7 +1667,7 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     if self.logs.is_empty() && self.error.is_none() {
                         let hint = match self.mode {
-                            Mode::Play => "Paste your host's room code or drop your .yaml file onto this window — files sync automatically.",
+                            Mode::Play => "Connect to see synced files and their full paths here.",
                             Mode::Host => "Click Start hosting to get a room code, drop your own .yaml if you're playing, then click Generate world.",
                         };
                         ui.weak(hint);
@@ -1637,76 +1742,145 @@ impl App {
         ui.end_row();
     }
 
+    fn select_room(&mut self, room: Option<SavedRoom>) {
+        let (code, name, slot) = room.map(|r| (r.code, r.name, r.slot)).unwrap_or_default();
+        self.room_code_input = code;
+        self.room_name = name;
+        self.slot_str = slot;
+        self.error = None;
+        self.status = "Disconnected.".into();
+    }
+
+    fn ui_server(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let idle = self.busy.is_none() && !self.desktop_panel.busy() && !self.room_panel.busy();
+        let code = self.room_code_input.trim().to_owned();
+        let selected = self
+            .settings
+            .saved_rooms
+            .iter()
+            .position(|r| r.code == code);
+        if self.room_open {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(room_label(&code, &self.room_name));
+                if ui
+                    .add_enabled(idle, egui::Button::new("Disconnect"))
+                    .clicked()
+                {
+                    self.disconnect();
+                }
+                if self.watching && self.busy.is_none() {
+                    ui.weak("Auto-sync on");
+                }
+            });
+            return;
+        }
+        egui::Grid::new("server_picker").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            ui.label("Server");
+            ui.horizontal(|ui| {
+                let mut choice = selected;
+                egui::ComboBox::from_id_salt("saved_rooms")
+                    .width(255.0)
+                    .selected_text(selected.map(|_| room_label(&code, &self.room_name)).unwrap_or("New server".into()))
+                    .show_ui(ui, |ui| {
+                        for (i, room) in self.settings.saved_rooms.iter().enumerate() {
+                            ui.selectable_value(&mut choice, Some(i), room_label(&room.code, &room.name));
+                        }
+                        ui.selectable_value(&mut choice, None, "New server");
+                    });
+                if choice != selected {
+                    self.select_room(choice.map(|i| self.settings.saved_rooms[i].clone()));
+                }
+                if ui.button("New server").clicked() {
+                    self.select_room(None);
+                }
+                if selected.is_some() && ui.button("Forget").on_hover_text("Remove the saved server from this PC. Your game stays on the server.").clicked() {
+                    self.settings.forget_room(&code);
+                    if let Err(e) = self.settings.save() {
+                        self.set_err(e.message);
+                    } else {
+                        self.select_room(None);
+                    }
+                }
+            });
+            ui.end_row();
+            if selected.is_none() {
+                ui.label("Server name");
+                ui.add(wide(&mut self.room_name).hint_text("Optional name on this PC").char_limit(48));
+                ui.end_row();
+            }
+            ui.label("Room code");
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 95.0).max(130.0);
+                let response = ui.add(egui::TextEdit::singleline(&mut self.room_code_input)
+                    .desired_width(w)
+                    .password(true)
+                    .hint_text("Paste the ACS room code"));
+                if response.changed() {
+                    if selected.is_some() {
+                        self.room_name.clear();
+                        self.slot_str.clear();
+                    }
+                    if let Some(saved) = self.settings.saved_rooms.iter().find(|r| r.code == self.room_code_input.trim()) {
+                        self.select_room(Some(saved.clone()));
+                    }
+                    self.error = None;
+                }
+                let connect = ui.add_enabled(idle && !self.room_code_input.trim().is_empty(), egui::Button::new("Connect"));
+                if connect.clicked() || (idle && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    self.connect_room(ctx);
+                }
+            });
+            ui.end_row();
+        });
+        ui.weak("Choose a saved server or paste its ACS room code. Enter the game address in your game client.");
+    }
+
     fn ui_play(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let idle = self.busy.is_none();
-
-        egui::Grid::new("play_inputs")
-            .num_columns(2)
-            .spacing([8.0, 5.0])
-            .show(ui, |ui| {
-                self.ui_ap_folder_row(ctx, ui);
-                ui.label("Room code");
-                if ui
-                    .add(
-                        wide(&mut self.room_code_input)
-                            .password(true)
-                            .hint_text("paste the room code"),
-                    )
-                    .changed()
-                {
-                    self.watch_stop.store(true, Ordering::Relaxed);
-                    self.watching = false;
-                    self.tunnel = None;
-                    self.last_synced_code = None;
-                    self.loaded_pack = None;
-                }
-                ui.end_row();
-            });
-
+        ui.add_enabled_ui(idle && !self.room_open, |ui| {
+            egui::Grid::new("play_inputs")
+                .num_columns(2)
+                .spacing([8.0, 5.0])
+                .show(ui, |ui| self.ui_ap_folder_row(ctx, ui));
+        })
+        .response
+        .on_disabled_hover_text("Disconnect before changing the sync folder.");
+        ui.add_space(6.0);
+        self.ui_server(ctx, ui);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let has_code = RoomCode::parse(self.room_code_input.trim()).is_ok();
-            let can_send_yaml = has_code && (idle || self.busy.as_deref() == Some("Syncing..."));
-            if ui
-                .add_enabled(can_send_yaml, egui::Button::new("Send files..."))
-                .on_hover_text("Send your YAML, custom world and game data together.")
-                .clicked()
-            {
-                self.pick_files_async(ctx, PickKind::ClientFiles, "Choose player files");
+        ui.horizontal_wrapped(|ui| {
+            if self.room_open {
+                if ui
+                    .add_enabled(idle, egui::Button::new("Send files..."))
+                    .on_hover_text("Send your YAML, custom world and game data together.")
+                    .clicked()
+                {
+                    self.pick_files_async(ctx, PickKind::ClientFiles, "Choose player files");
+                }
+                if !self.is_dedicated() && idle && ui.button("Sync now").clicked() {
+                    self.sync_and_play(ctx);
+                }
             }
-
-            if has_code
-                && !self.is_dedicated()
-                && !self.watching
-                && idle
-                && ui.button("Reconnect").clicked()
-            {
-                self.sync_and_play(ctx);
-            }
-
             let is_loaded = self
                 .resolved_ap_env()
                 .ok()
                 .is_some_and(|e| Target::new(e.root).state() != DeployState::Clean);
-            if ui
-                .add_enabled(idle && is_loaded, egui::Button::new("Restore"))
-                .clicked()
+            if is_loaded
+                && ui
+                    .add_enabled(idle, egui::Button::new("Restore"))
+                    .on_hover_text("Remove synced files and restore the local originals.")
+                    .clicked()
             {
                 self.disable_pack();
             }
-
-            if self.watching {
-                ui.weak("auto-sync on");
-            } else if has_code {
-                ui.weak("drop a player YAML here");
-            }
         });
-
-        ui.checkbox(
-            &mut self.auto_dependencies,
-            "Auto-send matching .apworld and game data with my YAML",
-        )
-        .on_hover_text("Sends the matching custom world and a named SM64 Romhack custom JSON when found. Select other data files manually.");
+        if self.room_open {
+            ui.checkbox(
+                &mut self.auto_dependencies,
+                "Auto-send matching .apworld and game data with my YAML",
+            )
+            .on_hover_text("Sends the matching custom world and a named SM64 Romhack custom JSON when found. Select other data files manually.");
+        }
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Advanced")
             .id_salt("play_advanced")
@@ -1732,7 +1906,7 @@ impl App {
                             );
                             if ui.add_enabled(idle, egui::Button::new("Save")).clicked() {
                                 self.save_settings();
-                                if RoomCode::parse(self.room_code_input.trim()).is_ok() {
+                                if self.room_open && !self.is_dedicated() {
                                     self.sync_and_play(ctx);
                                 } else {
                                     self.set_ok("Saved settings.");
@@ -1758,16 +1932,28 @@ impl App {
                     });
             });
 
+        if !self.room_open {
+            return;
+        }
         if let Ok(code) = RoomCode::parse(self.room_code_input.trim()) {
             if code.dedicated() {
                 let mut settings = self.settings.clone();
                 if !self.ap_root_str.trim().is_empty() {
                     settings.ap_root = Some(PathBuf::from(self.ap_root_str.trim()));
                 }
-                if self
-                    .desktop_panel
-                    .render(ctx, ui, &code, &settings, &mut self.slot_str, idle)
-                {
+                let was_connected = self.desktop_panel.connected();
+                let play =
+                    self.desktop_panel
+                        .render(ctx, ui, &code, &settings, &mut self.slot_str, idle);
+                if !was_connected && self.desktop_panel.connected() {
+                    self.remember_room();
+                    self.set_ok(if self.desktop_panel.draft() {
+                        "Connected. No game yet. Send player YAMLs and generate a game to start syncing."
+                    } else {
+                        "Connected. Select a player and click Play to sync files."
+                    });
+                }
+                if play {
                     self.sync_and_play(ctx);
                 }
                 if let Some(pack) = self.loaded_pack.clone().filter(|p| {
