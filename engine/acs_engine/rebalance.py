@@ -767,6 +767,14 @@ def _swap_plan(
             if target in expected:
                 expected[target][code, address, sender, flags] += 1
 
+    # Items still waiting for a continuing player can live in *any* world,
+    # including a departing one. Do not count starting inventory as a delivery.
+    waiting = Counter(
+        (remap[target], code, flags)
+        for sender, locs in old["locations"].items()
+        for address, (code, target, flags) in locs.items()
+        if target in remap and address not in checks.get((0, sender), ())
+    )
     continuing = []
     for prev, slot in remap.items():
         name, game = slots[prev]
@@ -803,6 +811,7 @@ def _swap_plan(
             "names": [p.name for p in players] + [HELPER_NAME],
             "continuing": continuing,
             "fill_seed": seed,
+            "waiting": [(*key, count) for key, count in waiting.items()],
         },
     )
 
@@ -873,6 +882,26 @@ def _validate_swap(
 
         if connect_ids(old, prev) != connect_ids(generated, slot):
             raise ValueError(f"Connection identity changed for {name}.")
+
+    # Count the generator's actual remaining pool, including rewards that
+    # will be granted immediately to replace a departed recipient's checks.
+    # Checked rewards already delivered to continuing players are fixed above.
+    delivered = {
+        (data["slot"], address)
+        for data in plan["continuing"]
+        for address in data["checked"]
+        if data["locations"][str(address)] is not None
+    }
+    remaining = Counter(
+        (target, code, flags)
+        for sender, locs in generated["locations"].items()
+        for address, (code, target, flags) in locs.items()
+        if target in previous and (sender, address) not in delivered
+    )
+    waiting = Counter({(slot, item, flags): n for slot, item, flags, n in plan["waiting"]})
+    added = remaining - waiting
+    if waiting - remaining or any(flags for _, _, flags in added) or added.total() > result["filler_added"]:
+        raise ValueError("The generator changed a continuing player's remaining items.")
 
     # The helper is never in the served session or in a client download.
     for key in (

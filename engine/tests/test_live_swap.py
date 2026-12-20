@@ -77,7 +77,7 @@ def session(tmp_path, monkeypatch):
         "seed_name": "same-seed",
         "slot_info": {1: FallbackNetworkSlot("Homer", SHAR), 2: FallbackNetworkSlot("Bob", "Gone")},
         "connect_names": {"Homer": (0, 1), "Bob": (0, 2)},
-        "locations": {1: {10: (30, 1, 1), 11: (90, 2, 0), 12: (40, 1, 0)}, 2: {20: (31, 1, 1)}},
+        "locations": {1: {10: (30, 1, 1), 11: (90, 2, 0), 12: (32, 1, 1)}, 2: {20: (31, 1, 1)}},
         "slot_data": {1: {"card_locations": (10, 11, 12), "ingamehints": {}}, 2: {}},
         "precollected_items": {1: [31], 2: []},
     }
@@ -210,6 +210,14 @@ def test_rejects_unsafe_archive_before_publication(session, problem, dry_run):
     with pytest.raises(ValueError):
         session.run(dry_run)
     assert before == _snapshot(session.root)
+
+
+def test_changed_remaining_item_is_rejected(session):
+    session.generated["locations"][1][12] = (9999, 1, 1)
+    session.generated["slot_data"][3]["placements"][2] = (1, 12, (9999, 1, 1))
+    session.generated["slot_data"][1]["ingamehints"] = {}
+    with pytest.raises(ValueError, match="remaining items"):
+        session.run(False)
 
 
 def test_inconsistent_save_is_rejected_before_generation(session):

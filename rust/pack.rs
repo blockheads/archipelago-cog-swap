@@ -208,6 +208,34 @@ impl Pack {
     }
 }
 
+/// A player name as Archipelago writes it into output filenames (`AP_<seed>_P<n>_<name>.<ext>`):
+/// characters invalid in filenames dropped, spaces turned into `_`; case-folded for comparison.
+/// "John Mon" and the `John_Mon` in `AP_..._P1_John_Mon.appxd` give the same key.
+pub fn slot_file_key(name: &str) -> String {
+    let safe: String = name
+        .trim()
+        .chars()
+        .filter(|c| !"<>:\"/\\|?*".contains(*c))
+        .map(|c| if c == ' ' { '_' } else { c })
+        .collect();
+    crate::files::fold(&safe)
+}
+
+/// Legacy packs without a roster may use the entire filename suffix as a
+/// slot label. Only strip known world/version suffixes, never "Bob_2" for "Bob".
+pub fn patch_is_for_slot(entry_slot: &str, wanted: &str) -> bool {
+    let (have, want) = (slot_file_key(entry_slot), slot_file_key(wanted));
+    if want.is_empty() {
+        return false;
+    }
+    have == want
+        || have
+            .strip_prefix(&format!("{want}_shar_"))
+            .is_some_and(|version| {
+                version.contains('.') && version.split('.').all(|n| n.parse::<u32>().is_ok())
+            })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

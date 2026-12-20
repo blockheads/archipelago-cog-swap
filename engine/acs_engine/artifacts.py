@@ -19,6 +19,11 @@ _DATA_SUFFIXES = {".json", ".txt", ".yaml", ".yml", ".csv", ".xml", ".dat"}
 _RESERVED = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
 
 
+def slot_file_key(name: str) -> str:
+    """Normalize AP's file-safe spelling for legacy files without a numeric slot."""
+    return re.sub(r'[\\:<>"|?*]', "", name.strip()).replace(" ", "_").casefold()
+
+
 def player_file_candidate(relative: str) -> bool:
     """Only portable relative paths and known player payloads can leave the host."""
     parts = relative.split("/")
@@ -90,7 +95,8 @@ def player_file_owner(relative: str, path: Path, slots: Slots) -> int | None:
     # a player-name prefix (e.g. Ann vs Anna) or send an anonymous ZIP to all.
     if not hints and ext != ".zip":
         owners = set(relative.split("/")[:-1]) | {path.stem}
-        hints.update(n for n, (p, _) in slots.items() if p in owners or p.replace(" ", "_") in owners)
+        keys = {slot_file_key(name) for name in owners}
+        hints.update(n for n, (p, _) in slots.items() if slot_file_key(p) in keys)
     if not hints:
         return None
     if len(hints) != 1:
