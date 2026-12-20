@@ -1,4 +1,5 @@
 //! Plain, functional desktop UI (`eframe`/`egui`) for Archipelago Cog Swap (`acs`).
+use crate::update;
 use archipelago_cog_swap::{
     ap_env::{self, ApEnv},
     config::Settings,
@@ -39,6 +40,7 @@ enum PickKind {
 }
 
 enum UiMsg {
+    Updates(Updates),
     Log(String),
     Progress(String, f32),
     PackLoaded(Box<Pack>),
@@ -62,6 +64,16 @@ enum UiMsg {
     Done,
 }
 
+enum Updates {
+    Idle,
+    Checking,
+    Current,
+    Available(update::Update),
+    Installing,
+    Restarting,
+    Failed(String),
+}
+
 struct RunningHost {
     session: HostSession,
     room_code: String,
@@ -76,6 +88,7 @@ struct RunningHost {
 struct App {
     mode: Mode,
     settings: Settings,
+    updates: Updates,
 
     // Setup
     ap_root_str: String,
@@ -184,7 +197,6 @@ impl App {
         let engine_str = settings
             .engine_dir
             .clone()
-            .or_else(|| ap_env::find_engine_dir(None).ok())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
@@ -211,8 +223,9 @@ impl App {
             .or_else(|| archipelago_cog_swap::config::default_session().ok())
             .unwrap_or_else(|| PathBuf::from("acs_session"));
 
-        Self {
+        let mut app = Self {
             mode: Mode::Play,
+            updates: Updates::Idle,
             room_code_input: settings.last_code.clone().unwrap_or_default(),
             slot_str: settings.slot_name.clone().unwrap_or_default(),
             python_str: settings
@@ -247,7 +260,32 @@ impl App {
             logs: VecDeque::with_capacity(200),
             tx,
             rx,
+        };
+        if !app.settings.skip_update_check {
+            app.run_update(ctx, None);
         }
+        app
+    }
+
+    fn run_update(&mut self, ctx: &egui::Context, release: Option<update::Update>) {
+        self.updates = if release.is_some() {
+            Updates::Installing
+        } else {
+            Updates::Checking
+        };
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = match release {
+                Some(update) => update.install(true).map(|()| Updates::Restarting),
+                None => update::check().map(|release| match release {
+                    Some(update) => Updates::Available(update),
+                    None => Updates::Current,
+                }),
+            };
+            let state = result.unwrap_or_else(|e| Updates::Failed(e.message));
+            let _ = tx.send(UiMsg::Updates(state));
+            ctx.request_repaint();
+        });
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {
@@ -284,6 +322,16 @@ impl App {
     fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                UiMsg::Updates(state) => {
+                    if let Updates::Failed(message) = &state {
+                        if matches!(self.updates, Updates::Installing) {
+                            self.set_err(message);
+                        } else {
+                            self.push_log(format!("Update check: {message}"));
+                        }
+                    }
+                    self.updates = state;
+                }
                 UiMsg::Log(l) => self.push_log(l),
                 UiMsg::Progress(t, f) => self.progress = Some((t, f)),
                 UiMsg::PackLoaded(p) => self.loaded_pack = Some(*p),
@@ -478,8 +526,7 @@ impl App {
         let py = ap_env.require_python()?.to_path_buf();
         let explicit =
             (!self.engine_str.trim().is_empty()).then(|| PathBuf::from(self.engine_str.trim()));
-        let dir = ap_env::find_engine_dir(explicit.as_deref())?;
-        Ok(EngineRunner::new(py, dir))
+        EngineRunner::resolve(py, explicit.as_deref())
     }
 
     fn refresh_host_roster(&mut self) {
@@ -1157,6 +1204,21 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages(ctx);
+        if matches!(self.updates, Updates::Restarting) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if matches!(self.updates, Updates::Installing) {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Updating ACS… The app will restart when ready.");
+                });
+            });
+            return;
+        }
         self.handle_dropped_files(ctx);
         self.maybe_auto_sync(ctx);
 
@@ -1189,7 +1251,27 @@ impl eframe::App for App {
                     }
                     self.refresh_host_roster();
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.ui_updates(ctx, ui);
+                });
             });
+
+            if let Updates::Available(release) = &self.updates {
+                let idle = self.busy.is_none() && self.running_host.is_none()
+                    && self.tunnel.is_none() && !self.watching;
+                let clicked = ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("ACS v{} is available.", release.version));
+                    let button = ui.add_enabled(idle, egui::Button::new("Update & restart"));
+                    if !idle {
+                        ui.weak("Finish playing or hosting first.");
+                    }
+                    button.clicked()
+                }).inner;
+                if clicked {
+                    self.run_update(ctx, Some(release.clone()));
+                    return;
+                }
+            }
 
             ui.separator();
 
@@ -1252,6 +1334,39 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn ui_updates(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.menu_button("Updates", |ui| {
+            let mut enabled = !self.settings.skip_update_check;
+            if ui.checkbox(&mut enabled, "Check on startup").changed() {
+                self.settings.skip_update_check = !enabled;
+                if let Err(e) = self.settings.save() {
+                    self.set_err(e.message);
+                }
+            }
+            match &self.updates {
+                Updates::Checking => {
+                    ui.label("Checking GitHub…");
+                }
+                Updates::Current => {
+                    ui.label("ACS is up to date.");
+                }
+                Updates::Failed(message) => {
+                    ui.label(message);
+                }
+                _ => {}
+            }
+            if ui
+                .add_enabled(
+                    !matches!(self.updates, Updates::Checking),
+                    egui::Button::new("Check now"),
+                )
+                .clicked()
+            {
+                self.run_update(ctx, None);
+            }
+        });
+    }
+
     fn ui_ap_folder_row(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.label("Archipelago folder");
         ui.horizontal(|ui| {
@@ -1556,7 +1671,7 @@ impl App {
                         ui.add(wide(&mut self.python_str).hint_text("auto-detected"));
                         ui.end_row();
                         ui.label("Engine folder");
-                        ui.add(wide(&mut self.engine_str).hint_text("auto-detected"));
+                        ui.add(wide(&mut self.engine_str).hint_text("built-in engine"));
                         ui.end_row();
                     });
             });

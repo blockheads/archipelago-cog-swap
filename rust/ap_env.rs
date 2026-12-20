@@ -271,40 +271,6 @@ fn parse_host_yaml_field(text: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Locates the `engine/` directory containing `acs_engine`.
-pub fn find_engine_dir(explicit: Option<&Path>) -> Result<PathBuf> {
-    let mut candidates: Vec<PathBuf> = vec![];
-    if let Some(p) = explicit {
-        candidates.push(p.to_path_buf());
-    }
-    if let Some(env_p) = std::env::var_os("ACS_ENGINE_DIR").map(PathBuf::from) {
-        candidates.push(env_p);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("engine"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("engine"));
-            if let Some(up) = dir.parent() {
-                candidates.push(up.join("engine"));
-                if let Some(up2) = up.parent() {
-                    candidates.push(up2.join("engine"));
-                }
-            }
-        }
-    }
-    for c in candidates {
-        if c.join("acs_engine/__main__.py").is_file() {
-            return crate::files::root(&c);
-        }
-    }
-    Err(Error::new(
-        "missing_engine",
-        "Could not locate the `engine/acs_engine` Python package. Pass `--engine-dir` or set `ACS_ENGINE_DIR`.",
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

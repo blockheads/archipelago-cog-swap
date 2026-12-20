@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "archipelago-cog-swap"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "blake3",
  "clap",
@@ -206,11 +206,17 @@ dependencies = [
  "eframe",
  "flate2",
  "getrandom 0.3.4",
+ "hex",
  "iroh",
  "rayon",
+ "reqwest",
  "rfd",
+ "rustls",
+ "self-replace",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "winit",
@@ -981,6 +987,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
+ "const-oid",
  "crypto-common 0.2.2",
 ]
 
@@ -3908,6 +3915,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -4167,6 +4175,17 @@ name = "seize"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
+
+[[package]]
+name = "self-replace"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
+dependencies = [
+ "fastrand",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "semver"

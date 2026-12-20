@@ -33,9 +33,9 @@ jobs:
           cp "$src" "out/${{ matrix.bin }}"
           "./out/${{ matrix.bin }}" --version
 
-          # Host bundle: binary + Python cog-swap engine + README in one archive.
+          # Both downloads contain the same self-updating binary with its host engine.
           cp "$src" stage/
-          cp -r engine README.md stage/
+          cp README.md stage/
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             powershell -Command "Compress-Archive -Path stage/* -DestinationPath out/${{ matrix.bundle }}"
           else
@@ -65,13 +65,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           printf '%s\n' \
+            '### Updating ACS' \
+            '' \
+            'Install v0.2.11 or newer manually once. ACS checks for stable releases on startup. Click **Update & restart** when you are finished hosting or playing. The executable now includes the host engine. Hosts still need Python and PyYAML.' \
+            '' \
             '### Downloads' \
             '' \
             '**Players (no Python required — download & double-click):**' \
             '- **Windows:** `acs-windows-x86_64.exe`' \
             '- **Linux:** `acs-linux-x86_64`' \
             '' \
-            '**Hosts (includes the `engine/` Python `/cog-swap` rebalancer alongside the binary):**' \
+            '**Hosts (executable and README):**' \
             '- **Windows:** `acs-host-windows-x86_64.zip`' \
             '- **Linux:** `acs-host-linux-x86_64.tar.gz`' \
             '' \

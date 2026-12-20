@@ -9,6 +9,14 @@ From the [**Latest Release**](https://github.com/blockheads/archipelago-cog-swap
 * **Joining:** `acs-windows-x86_64.exe` (Windows) or `acs-linux-x86_64` (Linux)
 * **Hosting:** `acs-host-windows-x86_64.zip` (Windows) or `acs-host-linux-x86_64.tar.gz` (Linux)
 
+## Updating ACS
+
+If you're on v0.2.10 or earlier, download the latest release once and start the new executable. Keep it in a folder you can write to. Both downloads include the matching host engine. Hosting still requires Python 3.10 or newer and PyYAML.
+
+ACS checks GitHub for stable releases in the background when the window opens. Click **Update & restart** when you're done playing or hosting. ACS checks the file size, SHA-256 digest and version before replacing the executable. Your session and settings stay in place. Use **Updates** to check manually or turn off startup checks.
+
+For the command line, `acs update --check` reports availability and `acs update` installs the update for the next launch. Other commands skip the update check. If you set an engine folder in **Host → Advanced**, `--engine-dir` or `ACS_ENGINE_DIR`, you maintain that separate copy yourself. Clear the override to use the built-in engine.
+
 ## Joining a game
 
 1. Open `acs` (on Linux, mark it executable first).

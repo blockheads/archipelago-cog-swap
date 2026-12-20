@@ -50,6 +50,9 @@ pub struct Settings {
     /// Max download speed in MB/s (0 or absent = unlimited).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_limit: Option<f64>,
+    /// Disable the one background release check at GUI startup.
+    #[serde(default)]
+    pub skip_update_check: bool,
 }
 
 impl Settings {
@@ -60,7 +63,28 @@ impl Settings {
     }
 
     pub fn load() -> Result<Self> {
-        Ok(files::read_json(&directory()?.join("settings.json")).unwrap_or_default())
+        let raw: serde_json::Value =
+            files::read_json(&directory()?.join("settings.json")).unwrap_or_default();
+        Ok(Self::from_settings(raw))
+    }
+
+    fn from_settings(raw: serde_json::Value) -> Self {
+        let legacy = raw.get("skip_update_check").is_none();
+        let mut settings: Self = serde_json::from_value(raw).unwrap_or_default();
+        // Old GUIs persisted the automatically discovered engine next to the
+        // executable. Keeping that default would pin updates to the old engine.
+        if legacy
+            && settings.engine_dir.as_deref().is_some_and(|path| {
+                path.ends_with("engine")
+                    && (!path.is_dir()
+                        || path
+                            .with_file_name(format!("acs{}", std::env::consts::EXE_SUFFIX))
+                            .is_file())
+            })
+        {
+            settings.engine_dir = None;
+        }
+        settings
     }
 
     pub fn save(&self) -> Result<()> {
@@ -104,4 +128,34 @@ pub fn ask(question: &str, default: Option<&str>, interactive: bool) -> Result<S
     } else {
         line
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_old_bundled_engine_but_keeps_explicit_overrides() {
+        let folder = tempfile::tempdir().unwrap();
+        let engine = folder.path().join("engine");
+        let old = serde_json::json!({"engine_dir": engine, "slot_name": "Alice"});
+        assert!(Settings::from_settings(old.clone()).engine_dir.is_none());
+        std::fs::create_dir(&engine).unwrap();
+        assert_eq!(
+            Settings::from_settings(old.clone()).engine_dir.as_ref(),
+            Some(&engine)
+        );
+        let exe = folder
+            .path()
+            .join(format!("acs{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(exe, b"old host").unwrap();
+        let migrated = Settings::from_settings(old);
+        assert_eq!(migrated.slot_name.as_deref(), Some("Alice"));
+        assert!(migrated.engine_dir.is_none());
+        assert!(!migrated.skip_update_check);
+        let manual = serde_json::json!({"engine_dir": engine, "skip_update_check": true});
+        let configured = Settings::from_settings(manual);
+        assert_eq!(configured.engine_dir, Some(engine));
+        assert!(configured.skip_update_check);
+    }
 }

@@ -2,8 +2,10 @@
 use crate::{pack::PlayerSummary, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -75,11 +77,56 @@ struct Envelope<T> {
 pub struct EngineRunner {
     pub python: PathBuf,
     pub engine_dir: PathBuf,
+    // The GUI can clone a runner for a background job. Keep its files until
+    // the last subprocess has finished.
+    _bundle: Option<Arc<tempfile::TempDir>>,
 }
 
 impl EngineRunner {
     pub fn new(python: PathBuf, engine_dir: PathBuf) -> Self {
-        Self { python, engine_dir }
+        Self {
+            python,
+            engine_dir,
+            _bundle: None,
+        }
+    }
+
+    pub fn resolve(python: PathBuf, custom: Option<&Path>) -> Result<Self> {
+        if let Some(path) = custom
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("ACS_ENGINE_DIR").map(PathBuf::from))
+        {
+            if !path.join("acs_engine/__main__.py").is_file() {
+                return Err(Error::new("missing_engine", "The selected engine folder has no acs_engine package. Clear the override to use the built-in engine."));
+            }
+            return Ok(Self::new(python, crate::files::root(&path)?));
+        }
+        Self::bundled(python)
+    }
+
+    fn bundled(python: PathBuf) -> Result<Self> {
+        let dir = tempfile::Builder::new().prefix("acs-engine-").tempdir()?;
+        let package = dir.path().join("acs_engine");
+        fs::create_dir(&package)?;
+        macro_rules! unpack {
+            ($($file:literal),+) => {
+                $(fs::write(package.join($file), include_bytes!(concat!("../engine/acs_engine/", $file)))?;)+
+            };
+        }
+        unpack!(
+            "__init__.py",
+            "__main__.py",
+            "ap_loader.py",
+            "generation.py",
+            "rebalance.py",
+            "state.py",
+            "swap_world.py"
+        );
+        Ok(Self {
+            python,
+            engine_dir: dir.path().to_path_buf(),
+            _bundle: Some(Arc::new(dir)),
+        })
     }
 
     fn run<T: serde::de::DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
@@ -94,7 +141,7 @@ impl EngineRunner {
             }
             _ => self.engine_dir.as_os_str().to_os_string(),
         };
-        cmd.env("PYTHONPATH", py_path);
+        cmd.env("PYTHONPATH", py_path).env("PYTHONSAFEPATH", "1");
 
         let output = cmd.output().map_err(|e| {
             Error::new(
@@ -258,6 +305,26 @@ mod tests {
     }
 
     #[test]
+    fn built_in_engine_matches_source_and_lives_as_long_as_the_runner() {
+        let runner = EngineRunner::bundled(PathBuf::from(test_python())).unwrap();
+        let dir = runner.engine_dir.clone();
+        let clone = runner.clone();
+        drop(runner);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("engine/acs_engine");
+        for entry in fs::read_dir(source).unwrap() {
+            let file = entry.unwrap();
+            if file.path().extension().is_some_and(|ext| ext == "py") {
+                assert_eq!(
+                    fs::read(file.path()).unwrap(),
+                    fs::read(dir.join("acs_engine").join(file.file_name())).unwrap()
+                );
+            }
+        }
+        drop(clone);
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn rust_python_ipc_inspect_roundtrip() {
         let py = test_python();
         let engine_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("engine");
@@ -285,5 +352,9 @@ mod tests {
         assert_eq!(res.player_count, 1);
         assert_eq!(res.active_players[0].name, "Alice");
         assert_eq!(res.active_players[0].checks_total, 2);
+
+        let embedded = EngineRunner::bundled(PathBuf::from(py)).unwrap();
+        let result = embedded.inspect(None, &md_path, None).unwrap();
+        assert_eq!(result.seed_name, res.seed_name);
     }
 }

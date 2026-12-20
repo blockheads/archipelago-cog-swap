@@ -1,4 +1,5 @@
 mod gui;
+mod update;
 
 use archipelago_cog_swap::{
     ap_env::{self, ApEnv},
@@ -155,6 +156,12 @@ enum Command {
     Status,
     /// Remove cached BLAKE3 objects not used by the current pack.
     Clean,
+    /// Install the latest stable ACS release. Run again to use the new version.
+    Update {
+        /// Report availability without installing.
+        #[arg(long)]
+        check: bool,
+    },
     /// Open the desktop GUI window.
     Gui,
 }
@@ -225,8 +232,7 @@ fn resolve_ap(settings: &Settings) -> Result<ApEnv> {
 
 fn resolve_engine(settings: &Settings, ap_env: &ApEnv) -> Result<EngineRunner> {
     let py = ap_env.require_python()?.to_path_buf();
-    let dir = ap_env::find_engine_dir(settings.engine_dir.as_deref())?;
-    Ok(EngineRunner::new(py, dir))
+    EngineRunner::resolve(py, settings.engine_dir.as_deref())
 }
 
 fn resolve_code(code: Option<String>, settings: &Settings) -> Result<RoomCode> {
@@ -244,6 +250,31 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
     archipelago_cog_swap::throttle::set(settings.speed_limit_bytes());
 
     match cmd {
+        Command::Update { check } => {
+            let current = env!("CARGO_PKG_VERSION");
+            let release = update::check()?;
+            let available = release.as_ref().map(|u| u.version.to_string());
+            if let Some(update) = release {
+                if !check {
+                    update.install(false)?;
+                }
+                if interactive {
+                    if check {
+                        eprintln!(
+                            "ACS v{} is available. Run `acs update` to install.",
+                            update.version
+                        );
+                    } else {
+                        eprintln!("Installed ACS v{}. Restart ACS to use it.", update.version);
+                    }
+                }
+            } else if interactive {
+                eprintln!("ACS v{current} is up to date.");
+            }
+            Ok(
+                json!({"current": current, "available": available, "installed": !check && available.is_some()}),
+            )
+        }
         Command::Setup {
             ap_root,
             store,
