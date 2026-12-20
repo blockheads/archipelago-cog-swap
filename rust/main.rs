@@ -20,10 +20,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
@@ -795,11 +792,6 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                 } else {
                     None
                 };
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop_ctrlc = stop.clone();
-                let _ = ctrlc::set_handler(move || {
-                    stop_ctrlc.store(true, Ordering::Relaxed);
-                });
                 eprintln!(
                     "Watching host every {interval}s for /cog-swap updates (Ctrl-C to stop)..."
                 );
@@ -810,7 +802,7 @@ fn run_command(cmd: Command, interactive: bool) -> Result<Value> {
                     &store,
                     slot_name.as_deref(),
                     Duration::from_secs(interval.max(2)),
-                    &stop,
+                    &archipelago_cog_swap::CANCELLED,
                 )?;
             }
             Ok(json!(summary))

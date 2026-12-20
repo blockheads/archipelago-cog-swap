@@ -168,6 +168,8 @@ pub fn watch_with_callback<F: FnMut(&Pack, bool)>(
 
     while !stop.load(Ordering::Relaxed) {
         match peer::fetch_pack(code, direct) {
+            // The user can stop watching or switch rooms during a network request.
+            _ if stop.load(Ordering::Relaxed) => break,
             Ok(pack) => {
                 if last.as_ref() != Some(&pack) {
                     let progress_only = last.as_ref().is_some_and(|old| old.same_deployment(&pack));

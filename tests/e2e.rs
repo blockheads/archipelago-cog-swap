@@ -121,6 +121,39 @@ fn e2e_cli_setup_join_push_yaml_status_and_disable() {
     assert!(client_ap.join("acs_patches/AP_777_P1_Alice.apz3").is_file());
     assert!(!client_ap.join("acs_patches/AP_777_P2_Bob.apz3").exists());
 
+    // The watch loop must observe the Ctrl-C handler already registered by main.
+    #[cfg(unix)]
+    {
+        use std::{
+            io::{BufRead, BufReader},
+            process::Stdio,
+            time::{Duration, Instant},
+        };
+        let mut watcher = Command::new(acs_bin())
+            .env("ACS_CONFIG_DIR", &client_cfg)
+            .args(["join", "--watch", "--peer-address", &direct_addr])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(watcher.stderr.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().contains("Watching host")));
+        let signal = Command::new("kill")
+            .args(["-INT", &watcher.id().to_string()])
+            .status();
+        let start = Instant::now();
+        while watcher.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = watcher.kill();
+                let _ = watcher.wait();
+                panic!("acs join --watch did not stop on Ctrl-C");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(signal.unwrap().success());
+        assert!(watcher.wait().unwrap().success());
+    }
+
     // 3. Push YAML from client to host (auto-accepted into host's Players/)
     let alice_yaml = tmp.path().join("alice.yaml");
     fs::write(&alice_yaml, "name: Alice\ngame: Hollow Knight\n").unwrap();
